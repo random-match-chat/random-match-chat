@@ -3,9 +3,8 @@
  *
  * 介面版本：v1（2026-10-11）　實作：server/match.c
  *
- * 與 division-of-labor-v2 第 5 節的差異：參數從 struct user *waiting[] 改成
- * struct match_cand cand[]。match_pick 是純函式，不該依賴 server 的 struct user
- * （有 fd、mutex）；這樣 match.c 可以單獨編譯、用自己的 main 測試。
+ * 參數使用 struct match_cand cand[]，不使用 struct user *：match_pick 是純函式，
+ * 不依賴 server 的 struct user（含 fd、mutex），match.c 可單獨編譯並以自己的 main 測試。
  *
  * 契約：
  *  - 純函式：不碰鎖、不碰 socket、不 malloc、不印東西。呼叫者持有 g_lock。
