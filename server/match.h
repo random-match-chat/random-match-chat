@@ -1,7 +1,7 @@
 /*
  * server/match.h -- 配對邏輯（純函式）
  *
- * 介面 v1：陳詠歆（2026-10-11）　實作 match.c：黃宥綾
+ * 介面版本：v1（2026-10-11）　實作：server/match.c
  *
  * 與 division-of-labor-v2 第 5 節的差異：參數從 struct user *waiting[] 改成
  * struct match_cand cand[]。match_pick 是純函式，不該依賴 server 的 struct user
@@ -19,7 +19,7 @@
  *  - 只回傳 index（0 <= first, second < n，first != second），不改 cand[]。
  *  - 回傳 1 = 找到並填好 out；0 = 沒有可配對的（out 不變）。
  *
- * 單元測試建議（宥綾，自己寫 main + assert）：
+ * 單元測試建議（實作者自己寫 main + assert）：
  *    n = 0 或 1；兩人無共同標籤；兩人有共同標籤；三人時選等最久的當 A；
  *    A 的兩個候選同分時選等較久的；等最久的人沒有任何對象時改選下一個；
  *    對稱性：把 cand[] 順序倒過來，選到的「人」不變。

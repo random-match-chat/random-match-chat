@@ -1,7 +1,7 @@
 /*
  * common/linebuf.h -- 行緩衝：把 byte stream 切成一行一行的訊息
  *
- * 介面 v1：陳詠歆（2026-10-11）　實作 linebuf.c：黃宥綾
+ * 介面版本：v1（2026-10-11）　實作：common/linebuf.c
  *
  * 為什麼不用 libunp 的 readline：
  *   static 變數 → 一個 process 只能服務一個 fd，多 thread 會互相覆蓋；
