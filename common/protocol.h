@@ -9,7 +9,11 @@
  *  - 接收端收到超過 MAX_LINE 的一行 = 協定違規：丟棄並關閉該連線
  *    （細節由 linebuf.h 定義）
  *  - 欄位格式：match_id 為十進位無號整數（最多 10 位）、round 為 1 或 2、
- *    port 為 1-65535、token 為 TOKEN_HEX_LEN 個十六進位字元
+ *    port 為 1-65535、token 為 TOKEN_HEX_LEN 個十六進位字元、
+ *    ip 為 IPv4 點分十進位（最多 15 字元）
+ *  - 只支援 IPv4：server 的 listen socket 必須用 AF_INET。若用 AF_INET6
+ *    （dual-stack），getpeername 會得到 "::ffff:a.b.c.d"，超過 15 字元，
+ *    client 用 AF_INET 也連不上。
  *  - 使用字串巨集（MSG_*、ROLE_*、DONE_*、ERR_*）而不是在各自的 .c 裡
  *    手打字面值：打錯名字編譯期會抓到，打錯字串只會走錯分支
  */
@@ -54,9 +58,14 @@
 _Static_assert(MATCH_MAX_LEN <= MAX_LINE, "MAX_LINE too small for the longest MATCH message");
 
 /* ===== 2. Timeout（連線階段）=====
- * 順序必須是 connect < 等連入 < server 階段逾時。
+ * 必須滿足：
+ *   connect < 等連入 < server 階段逾時
+ *   connect + 等 HELLO_ACK < server 階段逾時（主動方在 server 判逾時前一定已回報）
  * 正確性不靠它（有 server 裁決與輪次），但順序錯了會讓好的連線被白白拆掉。 */
 #define CONNECT_TIMEOUT_S       3      /* 主動方 connect（SO_SNDTIMEO） */
+#define HELLO_ACK_TIMEOUT_S     3      /* 主動方 connect 成功、送出 HELLO 後等 HELLO_ACK；
+                                          被動方可能還在等待中把連線暫存（race B #5），
+                                          沒有這個上限主動方會一直等 */
 #define WAIT_INBOUND_TIMEOUT_S  5      /* 被動方等連入 */
 #define ROUND_DEADLINE_S        8      /* server 計時 thread 的階段期限 */
 #define PENDING_CONN_MAX        8      /* 暫存連入連線上限（race B #5） */
@@ -65,6 +74,8 @@ _Static_assert(MATCH_MAX_LEN <= MAX_LINE, "MAX_LINE too small for the longest MA
 _Static_assert(CONNECT_TIMEOUT_S < WAIT_INBOUND_TIMEOUT_S
             && WAIT_INBOUND_TIMEOUT_S < ROUND_DEADLINE_S,
                "timeouts must satisfy connect < wait_inbound < round_deadline");
+_Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
+               "timeouts must satisfy connect + hello_ack < round_deadline");
 
 /* 連線階段輪次：MATCH 隱含第 1 輪，SWAP 之後是第 2 輪 */
 #define CONN_ROUND_1  1
