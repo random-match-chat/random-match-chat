@@ -127,11 +127,16 @@ void core_end_session(const char *reason)
 
     /* 通知 Server 本場對話結束原因 */
     if (g_server_fd >= 0 && g_match_id > 0) {
-        server_send("%s %u %s", MSG_DONE, g_match_id, reason);
+	if (server_send("%s %u %s", MSG_DONE, g_match_id, reason) < 0) {
+            fprintf(stderr, "[Core] DONE 送出失敗，結束程式\n");
+            core_quit();
+            return;
+        }
     }
 
     /* 重設 peer 緩衝與狀態，回到等待佇列 */
     linebuf_init(&g_lb_peer);
+    linebuf_init(&g_lb_stdin);
     g_match_id = 0;
     g_state = STATE_WAIT_MATCH;
 }
@@ -216,7 +221,8 @@ static void handle_server_line(const char *line)
         if (sscanf(line, "%*s %u", &mid) == 1) {
             g_match_id = mid;
             g_state = STATE_SESSION_ACTIVE;
-            conv_start(1, "peer"); /* v0 骨架先觸發 conv 對話建立 */
+            linebuf_init(&g_lb_stdin);
+	    conv_start(1, "peer"); /* v0 骨架先觸發 conv 對話建立 */
         }
     } else if (strcmp(cmd, MSG_PEER_OFFLINE) == 0) {
         uint32_t mid;
@@ -244,13 +250,17 @@ int main(int argc, char *argv[])
 
     const char *server_ip = argv[1];
     int server_port = atoi(argv[2]);
-    strncpy(g_my_nick, argv[3], sizeof(g_my_nick) - 1);
-    strncpy(g_my_tags, argv[4], sizeof(g_my_tags) - 1);
 
-    if (!proto_nick_valid(g_my_nick)) {
+    if (!proto_nick_valid(argv[3])) {
         fprintf(stderr, "錯誤: 暱稱格式不合法\n");
         return 1;
     }
+
+    memset(g_my_nick, 0, sizeof(g_my_nick));
+    strncpy(g_my_nick, argv[3], sizeof(g_my_nick) - 1);
+
+    memset(g_my_tags, 0, sizeof(g_my_tags));
+    strncpy(g_my_tags, argv[4], sizeof(g_my_tags) - 1);
 
     /* 忽略 SIGPIPE，防止斷線寫入 crash */
     signal(SIGPIPE, SIG_IGN);
@@ -296,11 +306,10 @@ int main(int argc, char *argv[])
         FD_ZERO(&rset);
         int maxfd = -1;
 
-        /* 監聽 stdin (對話進行中時開放鍵盤輸入) */
-        if (g_state == STATE_SESSION_ACTIVE) {
-            FD_SET(STDIN_FILENO, &rset);
-            if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
-        }
+        /* 全時監聽 stdin */
+	FD_SET(STDIN_FILENO, &rset);
+	if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+
         /* 監聽 Server 連線 */
         if (g_server_fd >= 0) {
             FD_SET(g_server_fd, &rset);
@@ -323,7 +332,14 @@ int main(int argc, char *argv[])
         if (FD_ISSET(STDIN_FILENO, &rset)) {
             char tmp[MAX_LINE];
             ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
-            if (n > 0) {
+            if (n <= 0) {
+		if (n < 0 && errno == EINTR) {} /* 被信號中斷，不視為 EOF */
+		else {
+		    core_quit();
+		    break;
+		}
+	    } else {
+		int session_ended = 0;
                 for (size_t off = 0; off < (size_t)n; ) {
                     off += linebuf_feed(&g_lb_stdin, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
@@ -331,9 +347,26 @@ int main(int argc, char *argv[])
                     while ((r = linebuf_next(&g_lb_stdin, line, sizeof(line))) != LB_NONE) {
                         if (r == LB_BAD) {
                             printf("訊息過長\n");
+			    fflush(stdout);
                         } else if (r == LB_LINE) {
-                            conv_on_stdin(line);
+			    if (g_state == STATE_SESSION_ACTIVE) {
+                                conv_on_stdin(line);
+                                if (g_state != STATE_SESSION_ACTIVE) {
+                                    linebuf_init(&g_lb_stdin);
+				    session_ended = 1;
+				    break;
+                                }
+                            } else if (g_state == STATE_WAIT_MATCH) {
+                                if (strcmp(line, "/quit") == 0) {
+                                    core_quit();
+                                    break;
+                                } 
+                            }
                         }
+                    }
+		    
+		    if (session_ended || !g_running) {
+                        break;
                     }
                 }
             }
@@ -344,16 +377,24 @@ int main(int argc, char *argv[])
             char tmp[MAX_LINE];
             ssize_t n = read(g_server_fd, tmp, sizeof(tmp));
             if (n <= 0) {
-                printf("[Core] 與 Server 連線中斷\n");
-                core_quit();
-                break;
+		if (n < 0 && errno == EINTR) {
+                } else {
+                    printf("與 Server 連線中斷\n");
+                    core_quit();
+                    break;
+                }
             }
             for (size_t off = 0; off < (size_t)n; ) {
                 off += linebuf_feed(&g_lb_server, tmp + off, (size_t)n - off);
                 char line[LINE_BUF_SIZE];
                 int r;
                 while ((r = linebuf_next(&g_lb_server, line, sizeof(line))) != LB_NONE) {
-                    if (r == LB_LINE) handle_server_line(line);
+		    if (r == LB_BAD) {
+                        core_quit();
+                        break;
+                    } else if (r == LB_LINE) handle_server_line(line);
+
+		    if (!g_running) break;
                 }
             }
         }
@@ -363,11 +404,14 @@ int main(int argc, char *argv[])
             char tmp[MAX_LINE];
             ssize_t n = read(g_peer_fd, tmp, sizeof(tmp));
             if (n <= 0) {
-                close(g_peer_fd);
-                g_peer_fd = -1;
-                linebuf_init(&g_lb_peer);
-                if (g_state == STATE_SESSION_ACTIVE) {
-                    conv_on_peer_closed(get_now_ms());
+		if (n < 0 && errno == EINTR) {
+                } else {
+                    close(g_peer_fd);
+                    g_peer_fd = -1;
+                    linebuf_init(&g_lb_peer);
+                    if (g_state == STATE_SESSION_ACTIVE) {
+                        conv_on_peer_closed(get_now_ms());
+                    }
                 }
             } else {
                 for (size_t off = 0; off < (size_t)n; ) {
@@ -375,7 +419,24 @@ int main(int argc, char *argv[])
                     char line[LINE_BUF_SIZE];
                     int r;
                     while ((r = linebuf_next(&g_lb_peer, line, sizeof(line))) != LB_NONE) {
-                        if (r == LB_LINE) conv_on_peer_line(line);
+			if (r == LB_BAD) {
+		            close(g_peer_fd);
+		            g_peer_fd = -1;
+		            linebuf_init(&g_lb_peer);
+		            if (g_state == STATE_SESSION_ACTIVE) {
+		                conv_on_peer_closed(get_now_ms());
+		            }
+		            break;
+		        } else if (r == LB_LINE){ 
+			    conv_on_peer_line(line);
+			    if (g_state != STATE_SESSION_ACTIVE) {
+                                break;
+                            }
+			}
+                    }
+
+		    if (g_peer_fd < 0 || g_state != STATE_SESSION_ACTIVE) {
+                        break;
                     }
                 }
             }
