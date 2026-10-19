@@ -589,27 +589,30 @@ static int parse_u32(const char *s, uint32_t *out)    /* 純十進位數字，�
     return 0;
 }
 
-/* "music,game" → bitmask；不合法回 0（1–5 個、不重複、都認得）*/
+/* "music,game" → bitmask；不合法回 0（1–5 個、不重複、都認得、不能有空標籤）。
+ * 不用 strtok_r：它會把連續的逗號當成一個，"music,"、",music"、"music,,game" 都會被放行。 */
 static uint32_t parse_tags(const char *s)
 {
-    char buf[MAX_TAGS_PER_USER * (MAX_TAG_NAME + 1) + 2];
-    if (strlen(s) >= sizeof buf)
-        return 0;
-    strcpy(buf, s);
     uint32_t bits = 0;
     int count = 0;
-    char *save = NULL;
-    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        if (strlen(tok) > MAX_TAG_NAME)
-            return 0;
-        uint32_t b = proto_tag_bit(tok);
+    for (;;) {
+        const char *end = strchr(s, ',');
+        size_t len = end ? (size_t)(end - s) : strlen(s);
+        if (len == 0 || len > MAX_TAG_NAME)
+            return 0;                   /* 空標籤（含首尾、連續逗號）或過長 */
+        char name[MAX_TAG_NAME + 1];
+        memcpy(name, s, len);
+        name[len] = '\0';
+        uint32_t b = proto_tag_bit(name);
         if (b == 0 || (bits & b))
             return 0;
         bits |= b;
         if (++count > MAX_TAGS_PER_USER)
             return 0;
+        if (!end)
+            return bits;
+        s = end + 1;
     }
-    return count >= MIN_TAGS_PER_USER ? bits : 0;
 }
 
 /* ===== 每個訊息的處理（在 owner thread 裡，不持鎖進來）===== */
