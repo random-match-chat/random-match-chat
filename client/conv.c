@@ -65,9 +65,7 @@ void conv_on_stdin(const char *line) {
                 return;
             }
 
-            char msg[1024];
-            snprintf(msg, sizeof(msg), "CHAT %s", line);
-            if (peer_send(msg) == -1) {
+            if (peer_send("CHAT %s", line) == -1) {
                 printf("傳送失敗\n");
                 fflush(stdout);
             }
