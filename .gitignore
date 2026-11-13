@@ -53,3 +53,9 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# Build outputs and test logs
+client_app
+server_app
+server_tsan
+server_*.log

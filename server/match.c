@@ -24,7 +24,6 @@ int match_pick(const struct match_cand cand[], int n,
 
     int best_A = -1;
     int best_B = -1;
-    int max_common = -1;
     uint64_t min_A_seq = (uint64_t)-1;
 
     // 1. 在「至少有一個可配對對象」的人當中，選 seq 最小（等最久）的當 A
@@ -70,7 +69,6 @@ int match_pick(const struct match_cand cand[], int n,
                 min_A_seq = cand[i].seq;
                 best_A = i;
                 best_B = local_best_B;
-                max_common = local_max_common;
             }
         }
     }

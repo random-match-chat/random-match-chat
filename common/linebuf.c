@@ -30,11 +30,13 @@ size_t linebuf_feed(struct linebuf *lb, const char *data, size_t n) {
                 lb->skipping = 1;
                 lb->len = (size_t)-1;
                 consumed++;
+                break;
             } else if (lb->len >= sizeof(lb->buf)) {
                 // 規則 (1)：緩衝區滿了仍無 '\n'（過長），進入略過模式
-                lb->skipping = 1;
+                lb->skipping = (c != '\n');
                 lb->len = (size_t)-1;
                 consumed++;
+                break;
             } else {
                 lb->buf[lb->len++] = c;
                 consumed++;
