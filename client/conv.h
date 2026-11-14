@@ -52,6 +52,7 @@
 void conv_start(int is_host, const char *peer_nick);
 
 /* 使用者在鍵盤輸入一行。可能是空字串（conv 忽略）。
+ * 遊戲進行中若遊戲要求逐鍵讀取（games/game.h 的 raw_input），參數是長度 1 的字串，不是一行。
  * 過長（超過 MAX_LINE）的輸入由 core 拒絕並提示，不會傳入 conv；
  * 507..511 bytes 的文字仍會傳入，聊天文字長度（MAX_CHAT_TEXT）的檢查由 conv 負責。
  * 以 '/' 開頭是指令，其他是聊天文字（送 "CHAT %s"）。 */

@@ -1,7 +1,8 @@
 /*
  * client/core.h -- Client 網路核心（core）提供給對話層（conv）的函式
  *
- * 介面版本：v1（2026-10-11）　實作：client/core.c
+ * 介面版本：v2（2026-11-14）　實作：client/core.c
+ * v2：新增 core_set_stdin_raw（遊戲框架的逐鍵讀取，見 games/game.h）。
  * 反方向（core 呼叫 conv）見 client/conv.h。
  *
  * 分層：
@@ -67,5 +68,13 @@ void core_end_session(const char *reason);
  * conv 不自行 peer_send("BYE")，否則會重複送出。
  * 同樣「呼叫之後 conv 不可再碰任何東西」。 */
 void core_quit(void);
+
+/* 切換 stdin 模式，給需要逐鍵讀取的遊戲使用（只由 games/game.c 呼叫）。
+ *   on = 1：存下目前的 termios，關閉 ICANON 與 ECHO。之後 core 每讀到一個 byte，
+ *           就跳過 linebuf，以長度 1 的字串呼叫 conv_on_stdin（Enter 為 "\n"）。
+ *   on = 0：還原進入前的 termios，stdin 回到逐行模式；已還原時不做事，可重複呼叫。
+ * core 在 core_quit、程式結束（atexit）與收到 SIGINT 時自行還原，不依賴呼叫端。
+ * 切換時 stdin 的 linebuf 內容丟棄。 */
+void core_set_stdin_raw(int on);
 
 #endif /* CORE_H */
