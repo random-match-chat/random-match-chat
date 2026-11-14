@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -23,6 +24,9 @@
 typedef enum {
     STATE_DISCONNECTED = 0,
     STATE_WAIT_MATCH,       /* 等待 Server 配對 */
+    STATE_CONNECTING_PEER,  /* 主動連線 Peer 中 */
+    STATE_WAIT_INBOUND,     /* 被動等待 Peer 連入 */
+    STATE_WAIT_CONNECTED,   /* 已成功握手，等待 Server 廣播 CONNECTED */
     STATE_SESSION_ACTIVE    /* P2P 對話進行中 (conv 接手) */
 } CoreState;
 
@@ -32,18 +36,28 @@ static int g_running = 1;
 static int g_server_fd = -1;
 static int g_listen_fd = -1;
 static int g_peer_fd = -1;
+static int g_tcp_connecting = 0; /* 1 = 非阻塞 connect() 尚在進行三向交握 */
 static uint16_t g_my_listen_port = 0;
 
 static char g_my_nick[NICK_BUF_SIZE];
 static char g_my_tags[MAX_LINE];
+
+/* 配對與連線狀態變數 */
 static uint32_t g_match_id = 0;
+static int      g_round = 1;
+static char     g_peer_nick[NICK_BUF_SIZE];
+static char     g_peer_ip[64];
+static int      g_peer_port = 0;
+static char     g_token[TOKEN_BUF_SIZE];
+static int      g_is_host = 0;
+static int64_t  g_conn_deadline_ms = 0;
 
 /* 行緩衝區 */
 static struct linebuf g_lb_stdin;
 static struct linebuf g_lb_server;
 static struct linebuf g_lb_peer;
 
-/* ===== 2. 時間與網路寫入輔助函式 ===== */
+/* ===== 2. 輔助函式 ===== */
 static int64_t get_now_ms(void)
 {
     struct timespec ts;
@@ -51,7 +65,15 @@ static int64_t get_now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + (ts.tv_nsec / 1000000);
 }
 
-/* 完整寫入，處理 EINTR */
+static void set_socket_sndtimeo(int fd, int sec)
+{
+    if (fd < 0) return;
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static ssize_t write_all(int fd, const char *buf, size_t len)
 {
     size_t total = 0;
@@ -67,7 +89,6 @@ static ssize_t write_all(int fd, const char *buf, size_t len)
     return (ssize_t)total;
 }
 
-/* 傳送一行訊息給 Server */
 static int server_send(const char *fmt, ...)
 {
     if (g_server_fd < 0) return -1;
@@ -83,26 +104,38 @@ static int server_send(const char *fmt, ...)
     return (write_all(g_server_fd, buf, (size_t)n + 1) < 0) ? -1 : 0;
 }
 
-/* ===== 3. client/core.h 規定的三大 API 實作 ===== */
+static void reset_peer_connection(void)
+{
+    if (g_peer_fd >= 0) {
+        close(g_peer_fd);
+        g_peer_fd = -1;
+    }
+    g_tcp_connecting = 0;
+    linebuf_init(&g_lb_peer);
+}
 
+static void fail_handshake_and_wait(void)
+{
+    reset_peer_connection();
+    g_conn_deadline_ms = 0;
+    server_send("%s %u %d %s", MSG_CONN_RESULT, g_match_id, g_round, RESULT_FAIL);
+    g_state = STATE_WAIT_CONNECTED;
+}
+
+/* ===== 3. client/core.h API 實作 ===== */
 int peer_send(const char *fmt, ...)
 {
-    if (g_peer_fd < 0) return -1; /* 無 peer 連線 */
-
+    if (g_peer_fd < 0 || g_tcp_connecting) return -1;
     char buf[LINE_BUF_SIZE];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    /* 長度檢查與防範格式錯誤 */
     if (n < 0 || n > (MAX_LINE - 1)) return -1;
-
-    /* 防禦：不可含 '\n' 或 '\0'，避免夾帶第二則訊息 */
     for (int i = 0; i < n; i++) {
         if (buf[i] == '\n' || buf[i] == '\0') return -1;
     }
-
     buf[n] = '\n';
     buf[n + 1] = '\0';
 
@@ -112,45 +145,34 @@ int peer_send(const char *fmt, ...)
 
 void core_end_session(const char *reason)
 {
-    /* 依合約：只有 /skip 時主動送 BYE 給對方 */
-    if (strcmp(reason, DONE_SKIP) == 0 && g_peer_fd >= 0) {
+    if (strcmp(reason, DONE_SKIP) == 0 && g_peer_fd >= 0 && !g_tcp_connecting) {
         char bye_msg[8];
         int len = snprintf(bye_msg, sizeof(bye_msg), "%s\n", MSG_BYE);
         if (len > 0) write_all(g_peer_fd, bye_msg, (size_t)len);
     }
+    reset_peer_connection();
 
-    /* 關閉 peer 連線 */
-    if (g_peer_fd >= 0) {
-        close(g_peer_fd);
-        g_peer_fd = -1;
-    }
-
-    /* 通知 Server 本場對話結束原因 */
     if (g_server_fd >= 0 && g_match_id > 0) {
-	if (server_send("%s %u %s", MSG_DONE, g_match_id, reason) < 0) {
-            fprintf(stderr, "[Core] DONE 送出失敗，結束程式\n");
+        if (server_send("%s %u %s", MSG_DONE, g_match_id, reason) < 0) {
             core_quit();
             return;
         }
     }
 
-    /* 重設 peer 緩衝與狀態，回到等待佇列 */
-    linebuf_init(&g_lb_peer);
     linebuf_init(&g_lb_stdin);
     g_match_id = 0;
+    g_conn_deadline_ms = 0;
     g_state = STATE_WAIT_MATCH;
 }
 
 void core_quit(void)
 {
-    /* 離開程式：peer 在就送 BYE，送 QUIT 給 server 後標記結束 */
-    if (g_peer_fd >= 0) {
+    if (g_peer_fd >= 0 && !g_tcp_connecting) {
         char bye_msg[8];
         int len = snprintf(bye_msg, sizeof(bye_msg), "%s\n", MSG_BYE);
         if (len > 0) write_all(g_peer_fd, bye_msg, (size_t)len);
-        close(g_peer_fd);
-        g_peer_fd = -1;
     }
+    reset_peer_connection();
 
     if (g_server_fd >= 0) {
         char quit_msg[8];
@@ -159,31 +181,26 @@ void core_quit(void)
         close(g_server_fd);
         g_server_fd = -1;
     }
-
     g_running = 0;
 }
 
-/* ===== 4. 基礎 Socket 建立 ===== */
-
+/* ===== 4. Socket 建立與 P2P 連線發起 ===== */
 static int setup_listening_socket(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = 0; /* 作業系統自動指派可用 Port */
+    addr.sin_port = 0;
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 5) < 0) {
         close(fd);
         return -1;
     }
-
     socklen_t len = sizeof(addr);
     if (getsockname(fd, (struct sockaddr *)&addr, &len) == 0) {
         g_my_listen_port = ntohs(addr.sin_port);
@@ -195,62 +212,225 @@ static int connect_to_server(const char *ip, int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-
     struct sockaddr_in serv_addr;
     memset(&serv_addr, 0, sizeof(serv_addr));
     serv_addr.sin_family = AF_INET;
     serv_addr.sin_port = htons((uint16_t)port);
-    inet_pton(AF_INET, ip, &serv_addr.sin_addr);
+    if (inet_pton(AF_INET, ip, &serv_addr.sin_addr) <= 0) {
+        close(fd);
+        return -1;
+    }
 
     if (connect(fd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
         close(fd);
         return -1;
     }
+    set_socket_sndtimeo(fd, CONNECT_TIMEOUT_S);
     return fd;
 }
 
-/* ===== 5. 訊息事件分發處理 ===== */
+static void on_peer_tcp_connected(void)
+{
+    int fl = fcntl(g_peer_fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(g_peer_fd, F_SETFL, fl & ~O_NONBLOCK);
+    set_socket_sndtimeo(g_peer_fd, CONNECT_TIMEOUT_S);
+    g_tcp_connecting = 0;
+    g_state = STATE_CONNECTING_PEER;
+    g_conn_deadline_ms = get_now_ms() + (HELLO_ACK_TIMEOUT_S * 1000);
+    if (peer_send("%s %u %d %s %s", MSG_HELLO, g_match_id, g_round, g_token, g_my_nick) < 0) {
+        fail_handshake_and_wait();
+    }
+}
 
+/* 發起非阻塞主動連線 (避免黑洞 IP 凍結 select) */
+static void initiate_connect_peer(void)
+{
+    reset_peer_connection();
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons((uint16_t)g_peer_port);
+    if (g_peer_port <= 0 || g_peer_port > 65535 ||
+        inet_pton(AF_INET, g_peer_ip, &serv_addr.sin_addr) <= 0) {
+        fail_handshake_and_wait();
+        return;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fail_handshake_and_wait();
+        return;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    printf("[Core] 正在連線至 Peer %s:%d ...\n", g_peer_ip, g_peer_port);
+    int rc = connect(fd, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
+    if (rc == 0) {
+        g_peer_fd = fd;
+        on_peer_tcp_connected();
+    } else if (errno == EINPROGRESS) {
+        g_peer_fd = fd;
+        g_tcp_connecting = 1;
+        g_state = STATE_CONNECTING_PEER;
+        g_conn_deadline_ms = get_now_ms() + (CONNECT_TIMEOUT_S * 1000);
+    } else {
+        close(fd);
+        fail_handshake_and_wait();
+    }
+}
+
+static void apply_match_role(const char *role)
+{
+    if (strcmp(role, ROLE_CONNECT) == 0) {
+        g_is_host = 1;
+        initiate_connect_peer();
+    } else if (strcmp(role, ROLE_LISTEN) == 0) {
+        g_is_host = 0;
+        reset_peer_connection();
+        g_state = STATE_WAIT_INBOUND;
+        g_conn_deadline_ms = get_now_ms() + (WAIT_INBOUND_TIMEOUT_S * 1000);
+        printf("[Core] 等待 Peer 連入中...\n");
+    } else {
+        fail_handshake_and_wait();
+    }
+}
+
+/* ===== 5. 訊息事件分發處理 ===== */
 static void handle_server_line(const char *line)
 {
     char cmd[32];
     if (sscanf(line, "%31s", cmd) != 1) return;
 
-    if (strcmp(cmd, MSG_CONNECTED) == 0) {
+    if (strcmp(cmd, MSG_MATCH) == 0) {
+        if (g_state != STATE_WAIT_MATCH) return;
         uint32_t mid;
-        if (sscanf(line, "%*s %u", &mid) == 1) {
+        char role[16], p_ip[64], p_nick[64], p_token[64];
+        int p_port;
+        if (sscanf(line, "%*s %u %63s %63s %d %63s %15s",
+                   &mid, p_nick, p_ip, &p_port, p_token, role) >= 6 &&
+            strlen(p_nick) < sizeof(g_peer_nick) &&
+            strlen(p_ip) < sizeof(g_peer_ip) &&
+            strlen(p_token) < sizeof(g_token)) {
             g_match_id = mid;
+            g_round = 1;
+            strcpy(g_peer_nick, p_nick);
+            strcpy(g_peer_ip, p_ip);
+            g_peer_port = p_port;
+            strcpy(g_token, p_token);
+            printf("[Core] 收到 MATCH: 對象=%s, 角色=%s\n", g_peer_nick, role);
+            apply_match_role(role);
+        }
+    } else if (strcmp(cmd, MSG_SWAP) == 0) {
+        uint32_t mid;
+        int r;
+        char role[16], extra[2];
+        if (sscanf(line, "%*s %u %d %15s %1s", &mid, &r, role, extra) == 3 &&
+            mid == g_match_id && r == 2 &&
+            (g_state == STATE_WAIT_CONNECTED ||
+             g_state == STATE_CONNECTING_PEER ||
+             g_state == STATE_WAIT_INBOUND)) {
+            printf("[Core] 收到 SWAP，進入 Round %d (角色: %s)\n", r, role);
+            g_round = r;
+            apply_match_role(role);
+        }
+    } else if (strcmp(cmd, MSG_CONNECTED) == 0) {
+        uint32_t mid;
+        char extra[2];
+        if (sscanf(line, "%*s %u %1s", &mid, extra) == 1 &&
+            mid == g_match_id && g_state == STATE_WAIT_CONNECTED) {
             g_state = STATE_SESSION_ACTIVE;
+            g_conn_deadline_ms = 0;
             linebuf_init(&g_lb_stdin);
-	    conv_start(1, "peer"); /* v0 骨架先觸發 conv 對話建立 */
+            conv_start(g_is_host, g_peer_nick);
+
+            /* 若對方在我們收到 CONNECTED 前已先送來對話訊息，依序補交給 conv */
+            char peer_line[LINE_BUF_SIZE];
+            int pr;
+            while (g_state == STATE_SESSION_ACTIVE &&
+                   (pr = linebuf_next(&g_lb_peer, peer_line, sizeof(peer_line))) != LB_NONE) {
+                if (pr == LB_BAD) {
+                    reset_peer_connection();
+                    conv_on_peer_closed(get_now_ms());
+                    break;
+                }
+                conv_on_peer_line(peer_line);
+            }
         }
     } else if (strcmp(cmd, MSG_PEER_OFFLINE) == 0) {
         uint32_t mid;
-        if (sscanf(line, "%*s %u", &mid) == 1 && mid == g_match_id) {
+        if (sscanf(line, "%*s %u", &mid) == 1 &&
+            mid == g_match_id && g_state == STATE_SESSION_ACTIVE) {
             conv_on_peer_offline();
         }
     } else if (strcmp(cmd, MSG_ABORT) == 0) {
-        if (g_peer_fd >= 0) {
-            close(g_peer_fd);
-            g_peer_fd = -1;
+        uint32_t mid;
+        if (sscanf(line, "%*s %u", &mid) == 1 &&
+            mid == g_match_id && g_match_id > 0 &&
+            g_state != STATE_SESSION_ACTIVE) {
+            reset_peer_connection();
+            g_match_id = 0;
+            g_conn_deadline_ms = 0;
+            g_state = STATE_WAIT_MATCH;
         }
-        g_match_id = 0;
-        g_state = STATE_WAIT_MATCH;
+    } else if (strcmp(cmd, MSG_ERROR) == 0) {
+        fprintf(stderr, "[Core] Server 錯誤: %s\n", line);
     }
 }
 
-/* ===== 6. 主程式進入點與 Select 迴圈 ===== */
+static void handle_peer_line(const char *line)
+{
+    char cmd[32];
+    if (sscanf(line, "%31s", cmd) != 1) {
+        fail_handshake_and_wait();
+        return;
+    }
 
+    if (g_state == STATE_WAIT_INBOUND) {
+        uint32_t mid;
+        int r;
+        char tk[64], p_nick[64], extra[2];
+        if (strcmp(cmd, MSG_HELLO) == 0 &&
+            sscanf(line, "%*s %u %d %63s %63s %1s", &mid, &r, tk, p_nick, extra) == 4 &&
+            mid == g_match_id && r == g_round &&
+            strcmp(tk, g_token) == 0 && strcmp(p_nick, g_peer_nick) == 0) {
+            printf("[Core] 驗證對方 HELLO 成功\n");
+            g_conn_deadline_ms = 0;
+            if (peer_send("%s %u %d", MSG_HELLO_ACK, g_match_id, g_round) < 0) {
+                fail_handshake_and_wait();
+                return;
+            }
+            server_send("%s %u %d %s", MSG_CONN_RESULT, g_match_id, g_round, RESULT_OK);
+            g_state = STATE_WAIT_CONNECTED;
+        } else {
+            fail_handshake_and_wait();
+        }
+    } else if (g_state == STATE_CONNECTING_PEER) {
+        uint32_t mid;
+        int r;
+        char extra[2];
+        if (strcmp(cmd, MSG_HELLO_ACK) == 0 &&
+            sscanf(line, "%*s %u %d %1s", &mid, &r, extra) == 2 &&
+            mid == g_match_id && r == g_round) {
+            printf("[Core] 收到 HELLO_ACK\n");
+            g_conn_deadline_ms = 0;
+            server_send("%s %u %d %s", MSG_CONN_RESULT, g_match_id, g_round, RESULT_OK);
+            g_state = STATE_WAIT_CONNECTED;
+        } else {
+            fail_handshake_and_wait();
+        }
+    }
+}
+
+/* ===== 6. 主程式迴圈 ===== */
 int main(int argc, char *argv[])
 {
     if (argc < 5) {
         fprintf(stderr, "用法: %s <server_ip> <server_port> <nick> <tags>\n", argv[0]);
         return 1;
     }
-
-    const char *server_ip = argv[1];
-    int server_port = atoi(argv[2]);
-
     if (!proto_nick_valid(argv[3])) {
         fprintf(stderr, "錯誤: 暱稱格式不合法\n");
         return 1;
@@ -258,26 +438,21 @@ int main(int argc, char *argv[])
 
     memset(g_my_nick, 0, sizeof(g_my_nick));
     strncpy(g_my_nick, argv[3], sizeof(g_my_nick) - 1);
-
     memset(g_my_tags, 0, sizeof(g_my_tags));
     strncpy(g_my_tags, argv[4], sizeof(g_my_tags) - 1);
-
-    /* 忽略 SIGPIPE，防止斷線寫入 crash */
     signal(SIGPIPE, SIG_IGN);
 
     linebuf_init(&g_lb_stdin);
     linebuf_init(&g_lb_server);
     linebuf_init(&g_lb_peer);
 
-    /* 1. 建立自身監聽 socket (取得 listen_port) */
     g_listen_fd = setup_listening_socket();
     if (g_listen_fd < 0) {
         perror("建立 listen socket 失敗");
         return 1;
     }
 
-    /* 2. 連線至 Server 並登入 */
-    g_server_fd = connect_to_server(server_ip, server_port);
+    g_server_fd = connect_to_server(argv[1], atoi(argv[2]));
     if (g_server_fd < 0) {
         perror("連線至 Server 失敗");
         close(g_listen_fd);
@@ -288,12 +463,20 @@ int main(int argc, char *argv[])
     server_send("%s %s", MSG_TAGS, g_my_tags);
     g_state = STATE_WAIT_MATCH;
 
-    /* 3. 事件多工主迴圈 */
     while (g_running) {
         int64_t now_ms = get_now_ms();
-
-        /* 由 conv 提供之逾時需求計算 select 等待時間 */
         int timeout_ms = conv_next_timeout_ms(now_ms);
+
+        /* 處理連線握手逾時 */
+        if (g_conn_deadline_ms > 0) {
+            if (now_ms >= g_conn_deadline_ms) {
+                fail_handshake_and_wait();
+            } else {
+                int conn_diff = (int)(g_conn_deadline_ms - now_ms);
+                if (timeout_ms < 0 || conn_diff < timeout_ms) timeout_ms = conn_diff;
+            }
+        }
+
         struct timeval tv;
         struct timeval *ptv = NULL;
         if (timeout_ms >= 0) {
@@ -302,149 +485,181 @@ int main(int argc, char *argv[])
             ptv = &tv;
         }
 
-        fd_set rset;
+        fd_set rset, wset;
         FD_ZERO(&rset);
+        FD_ZERO(&wset);
         int maxfd = -1;
 
-        /* 全時監聽 stdin */
-	FD_SET(STDIN_FILENO, &rset);
-	if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+        FD_SET(STDIN_FILENO, &rset);
+        if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
 
-        /* 監聽 Server 連線 */
         if (g_server_fd >= 0) {
             FD_SET(g_server_fd, &rset);
             if (g_server_fd > maxfd) maxfd = g_server_fd;
         }
-        /* 監聽 Peer 連線 */
         if (g_peer_fd >= 0) {
-            FD_SET(g_peer_fd, &rset);
-            if (g_peer_fd > maxfd) maxfd = g_peer_fd;
+            if (g_state == STATE_CONNECTING_PEER && g_tcp_connecting) {
+                FD_SET(g_peer_fd, &wset);
+                if (g_peer_fd > maxfd) maxfd = g_peer_fd;
+            } else if (g_state != STATE_WAIT_CONNECTED) {
+                FD_SET(g_peer_fd, &rset);
+                if (g_peer_fd > maxfd) maxfd = g_peer_fd;
+            }
+        }
+        /* 僅在 STATE_WAIT_INBOUND 接受連入，其餘狀態保留 kernel backlog 防搶跑誤殺 */
+        if (g_listen_fd >= 0 && g_state == STATE_WAIT_INBOUND) {
+            FD_SET(g_listen_fd, &rset);
+            if (g_listen_fd > maxfd) maxfd = g_listen_fd;
         }
 
-        int nready = select(maxfd + 1, &rset, NULL, NULL, ptv);
-
-        /* 每次 select 返回必定呼叫 conv_on_tick 驅動狀態機計時 */
+        int nready = select(maxfd + 1, &rset, &wset, NULL, ptv);
+        if (nready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         conv_on_tick(get_now_ms());
+        if (nready == 0) continue;
 
-        if (nready <= 0) continue;
+        /* 1. 優先處理 Server 訊息，確保狀態機先同步再 accept Peer */
+        if (g_server_fd >= 0 && FD_ISSET(g_server_fd, &rset)) {
+            char tmp[MAX_LINE];
+            ssize_t n = read(g_server_fd, tmp, sizeof(tmp));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) {
+                } else {
+                    printf("與 Server 連線中斷\n");
+                    core_quit();
+                    break;
+                }
+            } else {
+                for (size_t off = 0; off < (size_t)n && g_running; ) {
+                    off += linebuf_feed(&g_lb_server, tmp + off, (size_t)n - off);
+                    char line[LINE_BUF_SIZE];
+                    int r;
+                    while ((r = linebuf_next(&g_lb_server, line, sizeof(line))) != LB_NONE) {
+                        if (r == LB_BAD) {
+                            core_quit();
+                            break;
+                        }
+                        handle_server_line(line);
+                        if (!g_running) break;
+                    }
+                }
+            }
+        }
+        if (!g_running) break;
 
-        /* 處理 STDIN 輸入 */
+        /* 2. 非阻塞 connect() 完成檢查 */
+        if (g_peer_fd >= 0 && g_tcp_connecting && FD_ISSET(g_peer_fd, &wset)) {
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (getsockopt(g_peer_fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
+                fail_handshake_and_wait();
+            } else {
+                on_peer_tcp_connected();
+            }
+        }
+
+        /* 3. Accept 被動連線 */
+        if (g_listen_fd >= 0 && FD_ISSET(g_listen_fd, &rset)) {
+            struct sockaddr_in cli_addr;
+            socklen_t cli_len = sizeof(cli_addr);
+            int new_fd = accept(g_listen_fd, (struct sockaddr *)&cli_addr, &cli_len);
+            if (new_fd >= 0) {
+                if (g_state == STATE_WAIT_INBOUND && g_peer_fd < 0) {
+                    set_socket_sndtimeo(new_fd, CONNECT_TIMEOUT_S);
+                    g_peer_fd = new_fd;
+                } else {
+                    close(new_fd);
+                }
+            }
+        }
+
+        /* 4. 處理 STDIN */
         if (FD_ISSET(STDIN_FILENO, &rset)) {
             char tmp[MAX_LINE];
             ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
             if (n <= 0) {
-		if (n < 0 && errno == EINTR) {} /* 被信號中斷，不視為 EOF */
-		else {
-		    core_quit();
-		    break;
-		}
-	    } else {
-		int session_ended = 0;
-                for (size_t off = 0; off < (size_t)n; ) {
+                if (n < 0 && errno == EINTR) {
+                } else {
+                    core_quit();
+                    break;
+                }
+            } else {
+                int session_ended = 0;
+                for (size_t off = 0; off < (size_t)n && g_running; ) {
                     off += linebuf_feed(&g_lb_stdin, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
                     int r;
                     while ((r = linebuf_next(&g_lb_stdin, line, sizeof(line))) != LB_NONE) {
                         if (r == LB_BAD) {
                             printf("訊息過長\n");
-			    fflush(stdout);
-                        } else if (r == LB_LINE) {
-			    if (g_state == STATE_SESSION_ACTIVE) {
-                                conv_on_stdin(line);
-                                if (g_state != STATE_SESSION_ACTIVE) {
-                                    linebuf_init(&g_lb_stdin);
-				    session_ended = 1;
-				    break;
-                                }
-                            } else if (g_state == STATE_WAIT_MATCH) {
-                                if (strcmp(line, "/quit") == 0) {
-                                    core_quit();
-                                    break;
-                                } 
+                            fflush(stdout);
+                        } else if (g_state == STATE_SESSION_ACTIVE) {
+                            conv_on_stdin(line);
+                            if (g_state != STATE_SESSION_ACTIVE) {
+                                linebuf_init(&g_lb_stdin);
+                                session_ended = 1;
+                                break;
                             }
+                        } else if (strcmp(line, "/quit") == 0) {
+                            core_quit();
+                            break;
                         }
                     }
-		    
-		    if (session_ended || !g_running) {
-                        break;
-                    }
+                    if (session_ended || !g_running) break;
                 }
             }
         }
 
-        /* 處理 Server 訊息 */
-        if (g_server_fd >= 0 && FD_ISSET(g_server_fd, &rset)) {
-            char tmp[MAX_LINE];
-            ssize_t n = read(g_server_fd, tmp, sizeof(tmp));
-            if (n <= 0) {
-		if (n < 0 && errno == EINTR) {
-                } else {
-                    printf("與 Server 連線中斷\n");
-                    core_quit();
-                    break;
-                }
-            }
-            for (size_t off = 0; off < (size_t)n; ) {
-                off += linebuf_feed(&g_lb_server, tmp + off, (size_t)n - off);
-                char line[LINE_BUF_SIZE];
-                int r;
-                while ((r = linebuf_next(&g_lb_server, line, sizeof(line))) != LB_NONE) {
-		    if (r == LB_BAD) {
-                        core_quit();
-                        break;
-                    } else if (r == LB_LINE) handle_server_line(line);
-
-		    if (!g_running) break;
-                }
-            }
-        }
-
-        /* 處理 Peer 訊息與斷線 */
-        if (g_peer_fd >= 0 && FD_ISSET(g_peer_fd, &rset)) {
+        /* 5. 處理 Peer 訊息與斷線 */
+        if (g_peer_fd >= 0 && !g_tcp_connecting && FD_ISSET(g_peer_fd, &rset)) {
             char tmp[MAX_LINE];
             ssize_t n = read(g_peer_fd, tmp, sizeof(tmp));
             if (n <= 0) {
-		if (n < 0 && errno == EINTR) {
+                if (n < 0 && errno == EINTR) {
+                } else if (g_state == STATE_CONNECTING_PEER || g_state == STATE_WAIT_INBOUND) {
+                    fail_handshake_and_wait();
                 } else {
-                    close(g_peer_fd);
-                    g_peer_fd = -1;
-                    linebuf_init(&g_lb_peer);
+                    reset_peer_connection();
                     if (g_state == STATE_SESSION_ACTIVE) {
                         conv_on_peer_closed(get_now_ms());
                     }
                 }
             } else {
-                for (size_t off = 0; off < (size_t)n; ) {
+                for (size_t off = 0; off < (size_t)n && g_running; ) {
                     off += linebuf_feed(&g_lb_peer, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
                     int r;
-                    while ((r = linebuf_next(&g_lb_peer, line, sizeof(line))) != LB_NONE) {
-			if (r == LB_BAD) {
-		            close(g_peer_fd);
-		            g_peer_fd = -1;
-		            linebuf_init(&g_lb_peer);
-		            if (g_state == STATE_SESSION_ACTIVE) {
-		                conv_on_peer_closed(get_now_ms());
-		            }
-		            break;
-		        } else if (r == LB_LINE){ 
-			    conv_on_peer_line(line);
-			    if (g_state != STATE_SESSION_ACTIVE) {
-                                break;
+                    while (g_state != STATE_WAIT_CONNECTED &&
+                           (r = linebuf_next(&g_lb_peer, line, sizeof(line))) != LB_NONE) {
+                        if (r == LB_BAD) {
+                            if (g_state == STATE_CONNECTING_PEER || g_state == STATE_WAIT_INBOUND) {
+                                fail_handshake_and_wait();
+                            } else {
+                                reset_peer_connection();
+                                if (g_state == STATE_SESSION_ACTIVE) {
+                                    conv_on_peer_closed(get_now_ms());
+                                }
                             }
-			}
+                            break;
+                        }
+                        if (g_state == STATE_SESSION_ACTIVE) {
+                            conv_on_peer_line(line);
+                            if (g_state != STATE_SESSION_ACTIVE) break;
+                        } else {
+                            handle_peer_line(line);
+                        }
+                        if (g_peer_fd < 0) break;
                     }
-
-		    if (g_peer_fd < 0 || g_state != STATE_SESSION_ACTIVE) {
-                        break;
-                    }
+                    if (g_peer_fd < 0 || g_state == STATE_WAIT_CONNECTED) break;
                 }
             }
         }
     }
 
     if (g_listen_fd >= 0) close(g_listen_fd);
-    if (g_peer_fd >= 0)   close(g_peer_fd);
+    if (g_peer_fd >= 0) close(g_peer_fd);
     if (g_server_fd >= 0) close(g_server_fd);
     return 0;
 }
