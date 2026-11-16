@@ -123,6 +123,7 @@ int game_on_stdin(const char *line, int64_t now_ms);
  *                 自己是 guest → 放棄自己的邀請，改成回覆對方的。PLAYING 中回 GAME_REJECT。
  *                 不認得的遊戲種類回 GAME_REJECT。
  *   GAME_ACCEPT   INVITING → PLAYING；GAME_REJECT：INVITING → IDLE
+ *                 （兩者的 game id 要與自己送出的邀請相符，不符就忽略）
  *   GAME_ABORT    PLAYING 且 game id 相符：依第 2 節決定勝負，印訊息，呼叫 on_end → IDLE。
  *                 timeout 缺少或不是 host|guest 的欄位視為格式錯誤，當作 error 處理。
  *   遊戲訊息      PLAYING 且名稱屬於這個遊戲、game id 相符 → on_peer；否則丟棄 */
