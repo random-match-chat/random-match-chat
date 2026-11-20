@@ -140,7 +140,7 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
  *  HELLO_DECLINE <match_id>                  （進階）
  *  CHAT <text>                               text 可含空白，最多 MAX_CHAT_TEXT bytes
  *  BYE                                       主動結束，之後關閉連線
- * 以下為進階，v1 只先保留名稱，欄位見 proposal-v2.md 6.2：
+ * 以下為進階，v1 只先保留名稱：
  *  ROUND_START / ROUND_PAUSE / ROUND_RESUME / ROUND_END / VOTE / RESULT
  *  GAME_INVITE <game_id> rps|c4|tug
  *  GAME_ACCEPT <game_id> / GAME_REJECT <game_id>

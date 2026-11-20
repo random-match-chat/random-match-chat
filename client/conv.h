@@ -5,7 +5,7 @@
  * 反方向（conv 呼叫 core）見 client/core.h。
  *
  * 分層：conv 管「配對連上之後，這場對話怎麼進行」：解析指令、聊天顯示、
- *   狀態表 8.3（聊天中、確認中）。conv 不知道任何 fd；所有輸出到畫面由 conv 負責
+ *   狀態（聊天中、確認中）。conv 不知道任何 fd；所有輸出到畫面由 conv 負責
  *   （printf 之後 fflush(stdout)）；要送資料或結束對話，一律呼叫 core.h。
  *
  * 通則：

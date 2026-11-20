@@ -3,7 +3,6 @@
  *
  * 介面版本：v1（2026-11-14）
  * 實作：games/game.c（框架）、games/rps.c、games/c4.c、games/tug.c（三個遊戲各一組 game_ops）
- * 對應設計：proposal-v2 5.5、7.C、8.4–8.7。
  *
  * 分層：
  *   core.c --> conv.c --> game.c（框架）--> struct game_ops（各遊戲）
@@ -28,7 +27,7 @@
 #include "common/protocol.h"
 
 /* ===== 1. 常數 ===== */
-#define GAME_INVITE_TIMEOUT_MS  10000   /* 邀請後對方沒回覆，視為拒絕（5.5.1） */
+#define GAME_INVITE_TIMEOUT_MS  10000   /* 邀請後對方沒回覆，視為拒絕 */
 
 /* ===== 2. 遊戲模組介面 ===== */
 
