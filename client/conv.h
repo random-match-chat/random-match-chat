@@ -5,7 +5,7 @@
  * 反方向（conv 呼叫 core）見 client/core.h。
  *
  * 分層：conv 管「配對連上之後，這場對話怎麼進行」：解析指令、聊天顯示、
- *   狀態表 8.3（聊天中、確認中）。conv 不知道任何 fd；所有輸出到畫面由 conv 負責
+ *   狀態（聊天中、確認中）。conv 不知道任何 fd；所有輸出到畫面由 conv 負責
  *   （printf 之後 fflush(stdout)）；要送資料或結束對話，一律呼叫 core.h。
  *
  * 通則：
@@ -52,6 +52,7 @@
 void conv_start(int is_host, const char *peer_nick);
 
 /* 使用者在鍵盤輸入一行。可能是空字串（conv 忽略）。
+ * 遊戲進行中若遊戲要求逐鍵讀取（games/game.h 的 raw_input），參數是長度 1 的字串，不是一行。
  * 過長（超過 MAX_LINE）的輸入由 core 拒絕並提示，不會傳入 conv；
  * 507..511 bytes 的文字仍會傳入，聊天文字長度（MAX_CHAT_TEXT）的檢查由 conv 負責。
  * 以 '/' 開頭是指令，其他是聊天文字（送 "CHAT %s"）。 */

@@ -140,11 +140,12 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
  *  HELLO_DECLINE <match_id>                  （進階）
  *  CHAT <text>                               text 可含空白，最多 MAX_CHAT_TEXT bytes
  *  BYE                                       主動結束，之後關閉連線
- * 以下為進階，v1 只先保留名稱，欄位見 proposal-v2.md 6.2：
+ * 以下為進階，v1 只先保留名稱：
  *  ROUND_START / ROUND_PAUSE / ROUND_RESUME / ROUND_END / VOTE / RESULT
  *  GAME_INVITE <game_id> rps|c4|tug
  *  GAME_ACCEPT <game_id> / GAME_REJECT <game_id>
- *  GAME_ABORT <game_id> resign|violation|timeout|error
+ *  GAME_ABORT <game_id> resign|violation|error
+ *  GAME_ABORT <game_id> timeout host|guest   最後一個欄位是輸家的角色（絕對角色，不是「我」）
  *  RPS_COMMIT / RPS_REVEAL / C4_MOVE / C4_END / TUG_START / TUG_PULL / TUG_STATE / TUG_END
  */
 #define MSG_HELLO          "HELLO"
@@ -181,6 +182,10 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
 #define GAME_ABORT_VIOLATION  "violation"
 #define GAME_ABORT_TIMEOUT    "timeout"
 #define GAME_ABORT_ERROR      "error"
+
+/* GAME_ABORT timeout 的輸家欄位：host 為主動 connect 的一方 */
+#define GAME_ROLE_HOST   "host"
+#define GAME_ROLE_GUEST  "guest"
 
 /* ===== 6. 標籤 =====
  * 線上傳名稱（TAGS music,game）；server 轉成 uint32_t bitmask。
