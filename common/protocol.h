@@ -146,7 +146,7 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
  *  GAME_ACCEPT <game_id> / GAME_REJECT <game_id>
  *  GAME_ABORT <game_id> resign|violation|error
  *  GAME_ABORT <game_id> timeout host|guest   最後一個欄位是輸家的角色（絕對角色，不是「我」）
- * 
+ *
  *  RPS_COMMIT <game_id> <round> <hash>
  *  RPS_REVEAL <game_id> <round> <move> <nonce>
  *  C4_MOVE / C4_END / TUG_START / TUG_PULL / TUG_STATE / TUG_END
