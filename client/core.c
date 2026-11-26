@@ -52,6 +52,8 @@ static int      g_peer_port = 0;
 static char     g_token[TOKEN_BUF_SIZE];
 static int      g_is_host = 0;
 static int64_t  g_conn_deadline_ms = 0;
+static int64_t  g_next_ping_ms;
+static int64_t  g_last_server_rx_ms;
 
 /* 行緩衝區 */
 static struct linebuf g_lb_stdin;
@@ -489,6 +491,8 @@ int main(int argc, char *argv[])
     server_send("%s %s %u", MSG_LOGIN, g_my_nick, g_my_listen_port);
     server_send("%s %s", MSG_TAGS, g_my_tags);
     g_state = STATE_WAIT_MATCH;
+    g_next_ping_ms = get_now_ms();
+    g_last_server_rx_ms = get_now_ms();
 
     while (g_running) {
         int64_t now_ms = get_now_ms();
@@ -503,6 +507,22 @@ int main(int argc, char *argv[])
                 if (timeout_ms < 0 || conn_diff < timeout_ms) timeout_ms = conn_diff;
             }
         }
+        if(now_ms - g_last_server_rx_ms >= HB_TIMEOUT_S * 1000){
+            printf("與 Server 連線中斷\n");
+            core_quit();
+            break;
+        }
+        if (now_ms >= g_next_ping_ms) {
+            if(server_send("%s", MSG_PING) < 0){
+                core_quit();
+                break;
+            }
+            g_next_ping_ms = now_ms + HB_INTERVAL_S *1000;
+        }
+        int ping_diff = (int)(g_next_ping_ms - now_ms);
+        int hb_diff   = (int)(g_last_server_rx_ms + HB_TIMEOUT_S*1000 - now_ms);
+        if (timeout_ms < 0 || ping_diff < timeout_ms) timeout_ms = ping_diff;
+        if (timeout_ms < 0 || hb_diff < timeout_ms) timeout_ms = hb_diff;
 
         struct timeval tv;
         struct timeval *ptv = NULL;
@@ -559,6 +579,7 @@ int main(int argc, char *argv[])
                     break;
                 }
             } else {
+                g_last_server_rx_ms = get_now_ms();
                 for (size_t off = 0; off < (size_t)n && g_running; ) {
                     off += linebuf_feed(&g_lb_server, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
