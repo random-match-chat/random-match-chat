@@ -973,6 +973,13 @@ int main(int argc, char **argv)
             continue;
         }
 
+        tv.tv_sec = HB_TIMEOUT_S;
+        if (setsockopt(connfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) < 0) {
+            perror("setsockopt SO_RCVTIMEO");
+            close(connfd);
+            continue;
+        }
+
         /* 找空 slot＋發 uid（一次持鎖）*/
         struct user *u = NULL;
         uint32_t uid = 0;
