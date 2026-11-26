@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <time.h>
 #include <fcntl.h>
+#include <termios.h>
 #include <sys/types.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -57,21 +58,36 @@ static struct linebuf g_lb_stdin;
 static struct linebuf g_lb_server;
 static struct linebuf g_lb_peer;
 
-/* ===== 2. 輔助函式 ===== */
+/* 終端機 Raw Mode 狀態 */
+static struct termios g_orig_termios;
+static volatile sig_atomic_t g_termios_saved = 0;
+static int g_stdin_raw = 0;
+
+/* ===== 2. 終端機 Raw Mode 還原與輔助函式 ===== */
+static void restore_terminal_atexit(void)
+{
+    if (g_termios_saved) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        g_termios_saved = 0;
+    }
+}
+
+static void handle_sigint(int sig)
+{
+    (void)sig;
+    if (g_termios_saved) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        g_termios_saved = 0;
+    }
+    signal(SIGINT, SIG_DFL);
+    raise(SIGINT);
+}
+
 static int64_t get_now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + (ts.tv_nsec / 1000000);
-}
-
-static void set_socket_sndtimeo(int fd, int sec)
-{
-    if (fd < 0) return;
-    struct timeval tv;
-    tv.tv_sec = sec;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 static ssize_t write_all(int fd, const char *buf, size_t len)
@@ -123,6 +139,43 @@ static void fail_handshake_and_wait(void)
 }
 
 /* ===== 3. client/core.h API 實作 ===== */
+void core_set_stdin_raw(int on)
+{
+    if (on) {
+        if (g_stdin_raw) return;
+
+        /* 切換模式時丟棄尚未消費的逐行緩衝內容 */
+        linebuf_init(&g_lb_stdin);
+
+        if (isatty(STDIN_FILENO)) {
+            if (!g_termios_saved) {
+                if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
+                    g_termios_saved = 1;
+                    atexit(restore_terminal_atexit);
+                    signal(SIGINT, handle_sigint);
+                }
+            }
+            if (g_termios_saved) {
+                struct termios raw = g_orig_termios;
+                /* 關閉逐行緩衝與回顯，保留 ICRNL 讓 Enter 轉為 '\n' */
+                raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+                raw.c_cc[VMIN] = 1;
+                raw.c_cc[VTIME] = 0;
+                tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+            }
+        }
+        g_stdin_raw = 1;
+    } else {
+        if (!g_stdin_raw) return;
+
+        linebuf_init(&g_lb_stdin);
+        if (g_termios_saved && isatty(STDIN_FILENO)) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        }
+        g_stdin_raw = 0;
+    }
+}
+
 int peer_send(const char *fmt, ...)
 {
     if (g_peer_fd < 0 || g_tcp_connecting) return -1;
@@ -145,6 +198,8 @@ int peer_send(const char *fmt, ...)
 
 void core_end_session(const char *reason)
 {
+    core_set_stdin_raw(0);
+
     if (strcmp(reason, DONE_SKIP) == 0 && g_peer_fd >= 0 && !g_tcp_connecting) {
         char bye_msg[8];
         int len = snprintf(bye_msg, sizeof(bye_msg), "%s\n", MSG_BYE);
@@ -167,6 +222,8 @@ void core_end_session(const char *reason)
 
 void core_quit(void)
 {
+    core_set_stdin_raw(0);
+
     if (g_peer_fd >= 0 && !g_tcp_connecting) {
         char bye_msg[8];
         int len = snprintf(bye_msg, sizeof(bye_msg), "%s\n", MSG_BYE);
@@ -225,7 +282,6 @@ static int connect_to_server(const char *ip, int port)
         close(fd);
         return -1;
     }
-    set_socket_sndtimeo(fd, CONNECT_TIMEOUT_S);
     return fd;
 }
 
@@ -233,7 +289,6 @@ static void on_peer_tcp_connected(void)
 {
     int fl = fcntl(g_peer_fd, F_GETFL, 0);
     if (fl >= 0) fcntl(g_peer_fd, F_SETFL, fl & ~O_NONBLOCK);
-    set_socket_sndtimeo(g_peer_fd, CONNECT_TIMEOUT_S);
     g_tcp_connecting = 0;
     g_state = STATE_CONNECTING_PEER;
     g_conn_deadline_ms = get_now_ms() + (HELLO_ACK_TIMEOUT_S * 1000);
@@ -367,9 +422,8 @@ static void handle_server_line(const char *line)
         }
     } else if (strcmp(cmd, MSG_ABORT) == 0) {
         uint32_t mid;
-        if (sscanf(line, "%*s %u", &mid) == 1 &&
-            mid == g_match_id && g_match_id > 0 &&
-            g_state != STATE_SESSION_ACTIVE) {
+        if (sscanf(line, "%*s %u", &mid) == 1 && mid == g_match_id && g_match_id > 0) {
+            core_set_stdin_raw(0);
             reset_peer_connection();
             g_match_id = 0;
             g_conn_deadline_ms = 0;
@@ -506,8 +560,9 @@ int main(int argc, char *argv[])
                 if (g_peer_fd > maxfd) maxfd = g_peer_fd;
             }
         }
-        /* 僅在 STATE_WAIT_INBOUND 接受連入，其餘狀態保留 kernel backlog 防搶跑誤殺 */
-        if (g_listen_fd >= 0 && g_state == STATE_WAIT_INBOUND) {
+        /* WAIT_INBOUND 接受連入；WAIT_MATCH 立即關閉陌生連入；WAIT_CONNECTED 暫留 backlog 防 SWAP 搶跑 */
+        if (g_listen_fd >= 0 &&
+            (g_state == STATE_WAIT_INBOUND || g_state == STATE_WAIT_MATCH)) {
             FD_SET(g_listen_fd, &rset);
             if (g_listen_fd > maxfd) maxfd = g_listen_fd;
         }
@@ -567,7 +622,6 @@ int main(int argc, char *argv[])
             int new_fd = accept(g_listen_fd, (struct sockaddr *)&cli_addr, &cli_len);
             if (new_fd >= 0) {
                 if (g_state == STATE_WAIT_INBOUND && g_peer_fd < 0) {
-                    set_socket_sndtimeo(new_fd, CONNECT_TIMEOUT_S);
                     g_peer_fd = new_fd;
                 } else {
                     close(new_fd);
@@ -575,7 +629,7 @@ int main(int argc, char *argv[])
             }
         }
 
-        /* 4. 處理 STDIN */
+        /* 4. 處理 STDIN（支援逐鍵 raw mode 與一般逐行模式） */
         if (FD_ISSET(STDIN_FILENO, &rset)) {
             char tmp[MAX_LINE];
             ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
@@ -585,9 +639,25 @@ int main(int argc, char *argv[])
                     core_quit();
                     break;
                 }
+            } else if (g_stdin_raw) {
+                /* 逐鍵模式：跳過 linebuf，逐 byte 以長度 1 字串交給 conv_on_stdin */
+                for (ssize_t i = 0; i < n && g_running && g_stdin_raw; i++) {
+                    char ch[2];
+                    ch[0] = (tmp[i] == '\r') ? '\n' : tmp[i];
+                    ch[1] = '\0';
+
+                    if (g_state == STATE_SESSION_ACTIVE) {
+                        conv_on_stdin(ch);
+                    }
+                    /* 一旦遊戲結束並呼叫 core_set_stdin_raw(0)，立刻丟棄同一次 read() 剩餘按鍵 */
+                    if (!g_stdin_raw || g_state != STATE_SESSION_ACTIVE) {
+                        break;
+                    }
+                }
             } else {
+                /* 一般逐行模式 */
                 int session_ended = 0;
-                for (size_t off = 0; off < (size_t)n && g_running; ) {
+                for (size_t off = 0; off < (size_t)n && g_running && !g_stdin_raw; ) {
                     off += linebuf_feed(&g_lb_stdin, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
                     int r;
@@ -602,12 +672,15 @@ int main(int argc, char *argv[])
                                 session_ended = 1;
                                 break;
                             }
+                            if (g_stdin_raw) {
+                                break;
+                            }
                         } else if (strcmp(line, "/quit") == 0) {
                             core_quit();
                             break;
                         }
                     }
-                    if (session_ended || !g_running) break;
+                    if (session_ended || g_stdin_raw || !g_running) break;
                 }
             }
         }
@@ -658,6 +731,7 @@ int main(int argc, char *argv[])
         }
     }
 
+    core_set_stdin_raw(0);
     if (g_listen_fd >= 0) close(g_listen_fd);
     if (g_peer_fd >= 0) close(g_peer_fd);
     if (g_server_fd >= 0) close(g_server_fd);
