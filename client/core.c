@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 
 /* ===== 1. 核心狀態與全域變數 ===== */
 typedef enum {
@@ -120,6 +121,31 @@ static void fail_handshake_and_wait(void)
     g_conn_deadline_ms = 0;
     server_send("%s %u %d %s", MSG_CONN_RESULT, g_match_id, g_round, RESULT_FAIL);
     g_state = STATE_WAIT_CONNECTED;
+}
+
+static void set_peer_keepalive(int fd){
+    int flag;
+    unsigned int timeout_flag;
+    flag = 1;
+    if(setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag)) < 0){
+        perror("keepalive");
+    }
+    flag = P2P_KEEPIDLE_S;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &flag, sizeof(flag)) < 0){
+        perror("tcp keepidle");
+    }
+    flag = P2P_KEEPINTVL_S;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &flag, sizeof(flag)) < 0){
+        perror("tcp keepintvl");
+    }
+    flag = P2P_KEEPCNT;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &flag, sizeof(flag)) < 0){
+        perror("tcp keepcnt");
+    }
+    timeout_flag = P2P_USER_TIMEOUT_MS;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_flag, sizeof(timeout_flag)) < 0){
+        perror("tcp user timeout");
+    }
 }
 
 /* ===== 3. client/core.h API 實作 ===== */
@@ -233,6 +259,7 @@ static void on_peer_tcp_connected(void)
 {
     int fl = fcntl(g_peer_fd, F_GETFL, 0);
     if (fl >= 0) fcntl(g_peer_fd, F_SETFL, fl & ~O_NONBLOCK);
+    set_peer_keepalive(g_peer_fd);
     set_socket_sndtimeo(g_peer_fd, CONNECT_TIMEOUT_S);
     g_tcp_connecting = 0;
     g_state = STATE_CONNECTING_PEER;
@@ -569,6 +596,7 @@ int main(int argc, char *argv[])
                 if (g_state == STATE_WAIT_INBOUND && g_peer_fd < 0) {
                     set_socket_sndtimeo(new_fd, CONNECT_TIMEOUT_S);
                     g_peer_fd = new_fd;
+                    set_peer_keepalive(new_fd);
                 } else {
                     close(new_fd);
                 }
