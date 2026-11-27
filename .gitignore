@@ -60,3 +60,4 @@ server_app
 server_tsan
 server_*.log
 test_game_bin
+test_rps_bin
