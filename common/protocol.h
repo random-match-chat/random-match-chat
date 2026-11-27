@@ -77,6 +77,21 @@ _Static_assert(CONNECT_TIMEOUT_S < WAIT_INBOUND_TIMEOUT_S
 _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
                "timeouts must satisfy connect + hello_ack < round_deadline");
 
+/* ===== client 與 server 之間的 heartbeat ===== */
+#define HB_INTERVAL_S        2   /* client 每隔幾秒送一次 PING */
+#define HB_TIMEOUT_S         6   /* 超過幾秒沒收到對方任何資料就判定斷線（server、client 共用） */
+
+/* ===== P2P 連線的 TCP keepalive ===== */
+#define P2P_KEEPIDLE_S       5   /* 閒置幾秒後開始送 probe */
+#define P2P_KEEPINTVL_S      2   /* probe 之間隔幾秒 */
+#define P2P_KEEPCNT          3   /* 連續幾個 probe 沒回應就斷線 */
+#define P2P_USER_TIMEOUT_MS  11000  /* 送出的資料超過幾 ms 沒被 ACK 就斷線（TCP_USER_TIMEOUT） */
+
+_Static_assert(HB_INTERVAL_S * 3 <= HB_TIMEOUT_S,
+               "heartbeat timeout must be at least 3 ping intervals");
+_Static_assert(HB_TIMEOUT_S * 1000 < P2P_KEEPINTVL_S * P2P_KEEPCNT * 1000 + CONFIRM_WAIT_MS,
+               "heartbeat timeout must be shorter than p2p keepalive detection plus confirm wait");
+
 /* 連線階段輪次：MATCH 隱含第 1 輪，SWAP 之後是第 2 輪 */
 #define CONN_ROUND_1  1
 #define CONN_ROUND_2  2

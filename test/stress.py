@@ -6,11 +6,14 @@
   cooldown  兩個 client：/skip 後 30 秒內不再配回同一人，之後會再配
   stress    幾百個 client 隨機行為（失敗、沉默、斷線、RST）＋ 協定不變式檢查
   slow      一個不讀資料又狂送垃圾的 client 不能卡住別人（SO_SNDTIMEO、鎖外送出）
+  heartbeat 靜默的連線約 6 秒被關、有送 PING 的不會被關、靜默的一方讓對方收到 PEER_OFFLINE
 """
 import asyncio, os, random, socket, struct, sys, time
 
 HOST = "127.0.0.1"
 PORT = 9000
+HB_INTERVAL = 2.0   # 和 protocol.h 的 HB_INTERVAL_S、HB_TIMEOUT_S 對齊
+HB_TIMEOUT = 6.0
 TAGS = ["music", "game", "movie", "anime", "sport", "food", "travel", "tech"]
 
 violations = []
@@ -45,6 +48,7 @@ class Client:
         self.matches_seen = []     # (time, match id, peer nick)
         self.ended = []            # (time, match id, reason, peer nick)
         self.log = []
+        self.next_ping = 0.0
 
     def send(self, line):
         if not self.closed:
@@ -151,6 +155,8 @@ class Client:
             if self.st == "CHAT" and self.cur == mid:
                 loop.call_later(random.random() * 0.2, self.end_chat, mid, "peer_offline")
             # 其他情況是過期通知，client 會丟棄
+        elif cmd == "PONG":
+            pass
         elif cmd == "ERROR":
             stats["errors"] += 1
             if not getattr(self, "expect_errors", False):
@@ -162,6 +168,9 @@ class Client:
         try:
             await self.connect()
             while time.time() < until and not self.closed:
+                if time.time() >= self.next_ping:
+                    self.send("PING")
+                    self.next_ping = time.time() + HB_INTERVAL
                 try:
                     line = await asyncio.wait_for(self.r.readline(), timeout=1.0)
                 except asyncio.TimeoutError:
@@ -189,7 +198,24 @@ async def probe_alive():
 
 
 async def readline_t(r, t):
-    return (await asyncio.wait_for(r.readline(), timeout=t)).decode().strip()
+    """讀一行，略過 PONG；t 秒內沒有別的行就丟 asyncio.TimeoutError。"""
+    end = time.time() + t
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            raise asyncio.TimeoutError
+        line = (await asyncio.wait_for(r.readline(), timeout=left)).decode().strip()
+        if line != "PONG":
+            return line
+
+
+def start_pinger(w):
+    """背景 task：每 HB_INTERVAL 秒送一次 PING，讓長時間閒置的連線不會被 server 關掉。"""
+    async def loop():
+        while True:
+            await asyncio.sleep(HB_INTERVAL)
+            w.write(b"PING\n")
+    return asyncio.create_task(loop())
 
 
 # ---------------- 場景 ----------------
@@ -289,6 +315,7 @@ async def scenario_cooldown():
         return r, w
     ra, wa = await mk("ca")
     rb, wb = await mk("cb")
+    pingers = [start_pinger(wa), start_pinger(wb)]
     la = (await readline_t(ra, 2)).split(" ")
     await readline_t(rb, 2)
     mid = la[1]
@@ -307,7 +334,67 @@ async def scenario_cooldown():
     dt = time.time() - t0
     print("re-matched after %.1f s: %s" % (dt, line))
     assert line.startswith("MATCH") and 29 <= dt <= 33, dt
+    for p in pingers:
+        p.cancel()
     print("cooldown OK")
+
+
+async def scenario_heartbeat():
+    async def mk(nick, tags):
+        r, w = await asyncio.open_connection(HOST, PORT)
+        w.write(("LOGIN %s 4000\nTAGS %s\n" % (nick, tags)).encode())
+        return r, w
+
+    async def silent_is_closed():
+        r, w = await mk("hs", "tech")
+        t0 = time.time()
+        line = await asyncio.wait_for(r.readline(), timeout=HB_TIMEOUT + 3)
+        dt = time.time() - t0
+        if line != b"" or not (HB_TIMEOUT - 0.5 <= dt <= HB_TIMEOUT + 1.5):
+            violation("silent client: expected close after ~%.0f s, got %r after %.1f s" % (HB_TIMEOUT, line, dt))
+        else:
+            print("silent client closed after %.1f s" % dt)
+
+    async def pinging_survives():
+        r, w = await mk("hp", "sport")
+        pongs = 0
+        for _ in range(5):
+            w.write(b"PING\n")
+            line = await asyncio.wait_for(r.readline(), timeout=2)
+            if line.decode().strip() != "PONG":
+                violation("pinging client: expected PONG, got %r" % line)
+                return
+            pongs += 1
+            await asyncio.sleep(HB_INTERVAL)
+        w.close()
+        print("pinging client alive for %.0f s, %d PONG" % (5 * HB_INTERVAL, pongs))
+
+    async def silent_partner_offline():
+        ra, wa = await mk("ha", "music")
+        rb, wb = await mk("hb", "music")
+        la = (await readline_t(ra, 2)).split(" ")
+        await readline_t(rb, 2)
+        mid = la[1]
+        wa.write(("CONN_RESULT %s 1 ok\n" % mid).encode())
+        wb.write(("CONN_RESULT %s 1 ok\n" % mid).encode())
+        t0 = time.time()                    # ha 最後一次送資料
+        assert (await readline_t(ra, 2)) == "CONNECTED " + mid
+        assert (await readline_t(rb, 2)) == "CONNECTED " + mid
+        pinger = start_pinger(wb)           # hb 持續 PING，ha 不再送任何東西
+        try:
+            line = await readline_t(rb, HB_TIMEOUT + 4)
+        finally:
+            pinger.cancel()
+        dt = time.time() - t0
+        if line != "PEER_OFFLINE " + mid or not (HB_TIMEOUT - 0.5 <= dt <= HB_TIMEOUT + 1.5):
+            violation("silent partner: expected PEER_OFFLINE after ~%.0f s, got %r after %.1f s" % (HB_TIMEOUT, line, dt))
+        else:
+            print("PEER_OFFLINE after %.1f s of silence" % dt)
+        wb.close()
+
+    await asyncio.gather(silent_is_closed(), pinging_survives(), silent_partner_offline())
+    if not violations:
+        print("heartbeat OK")
 
 
 async def scenario_stress(n=None, secs=25):
@@ -383,7 +470,8 @@ async def main():
         PORT = int(sys.argv[2])
     random.seed(int(os.environ.get('SEED', '12345')))
     await {"basic": scenario_basic, "cooldown": scenario_cooldown, "stress": scenario_stress,
-           "slow": scenario_slow, "peer_offline": scenario_peer_offline}[sc]()
+           "slow": scenario_slow, "peer_offline": scenario_peer_offline,
+           "heartbeat": scenario_heartbeat}[sc]()
     if violations:
         print("FAILED: %d violations" % len(violations))
         sys.exit(1)

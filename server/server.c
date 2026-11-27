@@ -271,6 +271,13 @@ static void send_error(struct user *u, uint32_t uid, const char *reason)
     send_outbox(&ob);
 }
 
+static void send_pong(struct user *u, uint32_t uid)
+{
+    struct outbox ob = { .n = 0 };
+    ob_add(&ob, u, uid, "%s", MSG_PONG);
+    send_outbox(&ob);
+}
+
 /* ===== 以下函式都要「持有 g_lock」時呼叫 ===== */
 
 static void match_free(struct match *m)
@@ -771,7 +778,8 @@ static int handle_line(struct user *u, uint32_t uid, char *line)
     else if (strcmp(cmd, MSG_CONN_RESULT) == 0)  h_conn_result(u, uid, argc, argv);
     else if (strcmp(cmd, MSG_DONE) == 0)         h_done(u, uid, argc, argv);
     else if (strcmp(cmd, MSG_QUIT) == 0)         return argc == 1 ? -1 : (send_error(u, uid, ERR_BAD_MSG), 0);
-    else                                         send_error(u, uid, ERR_BAD_MSG);   /* PING、DECLINE 是進階 */
+    else if (strcmp(cmd, MSG_PING) == 0)         return argc == 1 ? (send_pong(u, uid),0) : (send_error(u, uid, ERR_BAD_MSG), 0);
+    else                                         send_error(u, uid, ERR_BAD_MSG);   /* DECLINE 是進階 */
     return 0;
 }
 
@@ -961,6 +969,13 @@ int main(int argc, char **argv)
         struct timeval tv = { SEND_TIMEOUT_S, 0 };      /* 慢 client 的 write 會逾時 */
         if (setsockopt(connfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) < 0) {
             perror("setsockopt SO_SNDTIMEO");
+            close(connfd);
+            continue;
+        }
+
+        tv.tv_sec = HB_TIMEOUT_S;
+        if (setsockopt(connfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) < 0) {
+            perror("setsockopt SO_RCVTIMEO");
             close(connfd);
             continue;
         }
