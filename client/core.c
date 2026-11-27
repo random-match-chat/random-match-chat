@@ -90,6 +90,15 @@ static int64_t get_now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + (ts.tv_nsec / 1000000);
 }
 
+static void set_socket_sndtimeo(int fd, int sec)
+{
+    if (fd < 0) return;
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static ssize_t write_all(int fd, const char *buf, size_t len)
 {
     size_t total = 0;
@@ -282,6 +291,7 @@ static int connect_to_server(const char *ip, int port)
         close(fd);
         return -1;
     }
+    set_socket_sndtimeo(fd, CONNECT_TIMEOUT_S);
     return fd;
 }
 
@@ -289,6 +299,7 @@ static void on_peer_tcp_connected(void)
 {
     int fl = fcntl(g_peer_fd, F_GETFL, 0);
     if (fl >= 0) fcntl(g_peer_fd, F_SETFL, fl & ~O_NONBLOCK);
+    set_socket_sndtimeo(g_peer_fd, CONNECT_TIMEOUT_S);
     g_tcp_connecting = 0;
     g_state = STATE_CONNECTING_PEER;
     g_conn_deadline_ms = get_now_ms() + (HELLO_ACK_TIMEOUT_S * 1000);
@@ -422,7 +433,9 @@ static void handle_server_line(const char *line)
         }
     } else if (strcmp(cmd, MSG_ABORT) == 0) {
         uint32_t mid;
-        if (sscanf(line, "%*s %u", &mid) == 1 && mid == g_match_id && g_match_id > 0) {
+        if (sscanf(line, "%*s %u", &mid) == 1 &&
+            mid == g_match_id && g_match_id > 0 &&
+            g_state != STATE_SESSION_ACTIVE) {
             core_set_stdin_raw(0);
             reset_peer_connection();
             g_match_id = 0;
@@ -560,9 +573,8 @@ int main(int argc, char *argv[])
                 if (g_peer_fd > maxfd) maxfd = g_peer_fd;
             }
         }
-        /* WAIT_INBOUND 接受連入；WAIT_MATCH 立即關閉陌生連入；WAIT_CONNECTED 暫留 backlog 防 SWAP 搶跑 */
-        if (g_listen_fd >= 0 &&
-            (g_state == STATE_WAIT_INBOUND || g_state == STATE_WAIT_MATCH)) {
+        /* 僅在 STATE_WAIT_INBOUND 接受連入，其餘狀態保留 kernel backlog 防搶跑誤殺 */
+        if (g_listen_fd >= 0 && g_state == STATE_WAIT_INBOUND) {
             FD_SET(g_listen_fd, &rset);
             if (g_listen_fd > maxfd) maxfd = g_listen_fd;
         }
@@ -622,6 +634,7 @@ int main(int argc, char *argv[])
             int new_fd = accept(g_listen_fd, (struct sockaddr *)&cli_addr, &cli_len);
             if (new_fd >= 0) {
                 if (g_state == STATE_WAIT_INBOUND && g_peer_fd < 0) {
+                    set_socket_sndtimeo(new_fd, CONNECT_TIMEOUT_S);
                     g_peer_fd = new_fd;
                 } else {
                     close(new_fd);
