@@ -9,7 +9,7 @@ TEST_RPS_BIN = test_rps_bin
 TEST_CONV_BIN = test_conv_game_bin
 
 COMMON_OBJS = common/linebuf.o
-CLIENT_OBJS = client/core.o client/conv.o games/game.o games/rps.o $(COMMON_OBJS)
+CLIENT_OBJS = client/core.o client/conv.o games/game.o games/rps.o games/tug.o $(COMMON_OBJS)
 SERVER_OBJS = server/server.o server/match.o $(COMMON_OBJS)
 
 CLEANFILES = $(CLIENT_BIN) $(SERVER_BIN) $(TEST_GAME_BIN) $(TEST_RPS_BIN) $(TEST_CONV_BIN) *.o */*.o
