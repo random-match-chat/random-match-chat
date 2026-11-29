@@ -1,7 +1,7 @@
 /*
  * server/match.h -- 配對邏輯（純函式）
  *
- * 介面版本：v2（2026-10-13，加 can_pair）　實作：server/match.c
+ * 介面版本：v3（2026-11-29，加 min_common）　實作：server/match.c
  *
  * 參數使用 struct match_cand cand[]，不使用 struct user *：match_pick 是純函式，
  * 不依賴 server 的 struct user（含 fd、mutex），match.c 可單獨編譯並以自己的 main 測試。
@@ -11,7 +11,8 @@
  *  - cand[] 只放狀態是「等待」的使用者，順序不拘；server 自己用平行陣列
  *    記住 cand[i] 對應哪個 struct user *。
  *  - 配對條件（兩個都要成立）：
- *      (a) 共同標籤數 >= MATCH_MIN_COMMON（兩人 tags 的 AND 有幾個 bit）；
+ *      (a) 共同標籤數 >= 兩人 min_common 中較小的（兩人 tags 的 AND 有幾個 bit）；
+ *          server 讓等比較久的人先放寬，所以較小的就是等比較久那一方的門檻。
  *      (b) can_pair(ctx, i, j) 回傳非 0。
  *  - 「誰不能跟誰配」由 server 決定，match.c 不知道原因，只問 can_pair：
  *      MVP：剛結束對話的兩人在 N 秒內不能再配（skip、peer_bye、peer_lost、ABORT）；
@@ -36,20 +37,19 @@
  *          return !((i == 0 && j == 1) || (i == 1 && j == 0));
  *      }
  *      ... match_pick(cand, 3, no_01, NULL, &out) ...
- *
- * 進階的放寬條件可能再加參數（冷卻不用，走 can_pair）；呼叫端只有 server 一處，改動範圍小。
  */
 #ifndef MATCH_H
 #define MATCH_H
 
 #include <stdint.h>
 
-#define MATCH_MIN_COMMON 1
+#define MATCH_MIN_COMMON 1   /* 沒放寬時的門檻；server 填 min_common 時用 */
 
 struct match_cand {
     uint32_t tags;   /* 標籤 bitmask（見 protocol.h 的 TAG_NAMES） */
     uint64_t seq;    /* 進入等待的序號，越小等越久；必須互不相同。
                         server 在 g_lock 內遞增發號；/skip 後重新進入等待要拿新序號 */
+    int min_common;  /* 這個人目前要求的最少共同標籤數（0 = 不要求），由 server 填 */
 };
 
 struct pair {

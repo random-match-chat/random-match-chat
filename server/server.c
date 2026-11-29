@@ -3,7 +3,7 @@
  *
  * 設計說明：final-project/server-design.md
  *
- * 五條規則（讀程式前先記住）：
+ * 五條規則：
  *   R1 兩把鎖：g_lock 保護共享資料（users[]／matches[] 的「資料欄位」），
  *      每個 user 一把 wlock 保護「這條連線的寫出」（fd、wgen）。
  *   R2 上鎖順序：先 g_lock 再 wlock；持有 wlock 時絕不要 g_lock。
@@ -51,6 +51,9 @@
 #define OUT_MAX            4              /* 一個臨界區最多要送幾則（ABORT×2、SWAP×2…）*/
 #define QMAX               16             /* 每個人的出訊息佇列長度（正常時只會有 0–2 則）*/
 #define QLINE_SIZE         200            /* 最長的 server 訊息是 MATCH（< 170 bytes）*/
+#ifndef MATCH_RELAX_S
+#define MATCH_RELAX_S      60             /* 等待超過這個秒數，共同標籤門檻降為 0 */
+#endif
 _Static_assert(MATCH_MAX_LEN < QLINE_SIZE, "QLINE_SIZE too small for MATCH");
 _Static_assert(SEND_TIMEOUT_S < ROUND_DEADLINE_S,
                "SO_SNDTIMEO must be shorter than the round deadline");
@@ -93,6 +96,7 @@ struct user {
     int      port;               /* LOGIN 帶來的 listen port */
     uint32_t tags;
     uint64_t seq;                /* 進入等待的序號 */
+    int64_t  wait_since_ms;      /* 進入等待的時間（now_ms），重新等待時更新 */
     int      match;              /* matches[] 的 index，-1 = 沒有 */
     uint32_t last_peer_uid;      /* 上一個對象（0 = 沒有）*/
     int64_t  last_until_ms;      /* 到這個時間之前不能再配回 last_peer_uid */
@@ -301,6 +305,7 @@ static void user_to_waiting(struct user *u)
     u->state = U_WAITING;
     u->seq = g_next_seq++;
     u->match = -1;
+    u->wait_since_ms = now_ms();
 }
 
 static void note_last_peer(struct user *u, uint32_t peer_uid, int64_t now)
@@ -365,6 +370,8 @@ static int try_match_once(struct outbox *ob, int64_t now)
             continue;
         g_cand[n].tags = u->tags;
         g_cand[n].seq = u->seq;
+        g_cand[n].min_common = (now - u->wait_since_ms >= (int64_t)MATCH_RELAX_S * 1000)
+                                ? 0 : MATCH_MIN_COMMON;
         g_cand_user[n] = u;
         n++;
     }
@@ -994,6 +1001,7 @@ int main(int argc, char **argv)
                 u->port = 0;
                 u->tags = 0;
                 u->seq = 0;
+                u->wait_since_ms = 0;
                 u->match = -1;
                 u->last_peer_uid = 0;
                 u->last_until_ms = 0;
