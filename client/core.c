@@ -86,7 +86,7 @@ static void handle_sigint(int sig)
     raise(SIGINT);
 }
 
-static int64_t get_now_ms(void)
+int64_t core_now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -331,7 +331,7 @@ static void on_peer_tcp_connected(void)
     set_socket_sndtimeo(g_peer_fd, CONNECT_TIMEOUT_S);
     g_tcp_connecting = 0;
     g_state = STATE_CONNECTING_PEER;
-    g_conn_deadline_ms = get_now_ms() + (HELLO_ACK_TIMEOUT_S * 1000);
+    g_conn_deadline_ms = core_now_ms() + (HELLO_ACK_TIMEOUT_S * 1000);
     if (peer_send("%s %u %d %s %s", MSG_HELLO, g_match_id, g_round, g_token, g_my_nick) < 0) {
         fail_handshake_and_wait();
     }
@@ -370,7 +370,7 @@ static void initiate_connect_peer(void)
         g_peer_fd = fd;
         g_tcp_connecting = 1;
         g_state = STATE_CONNECTING_PEER;
-        g_conn_deadline_ms = get_now_ms() + (CONNECT_TIMEOUT_S * 1000);
+        g_conn_deadline_ms = core_now_ms() + (CONNECT_TIMEOUT_S * 1000);
     } else {
         close(fd);
         fail_handshake_and_wait();
@@ -386,7 +386,7 @@ static void apply_match_role(const char *role)
         g_is_host = 0;
         reset_peer_connection();
         g_state = STATE_WAIT_INBOUND;
-        g_conn_deadline_ms = get_now_ms() + (WAIT_INBOUND_TIMEOUT_S * 1000);
+        g_conn_deadline_ms = core_now_ms() + (WAIT_INBOUND_TIMEOUT_S * 1000);
         printf("[Core] 等待 Peer 連入中...\n");
     } else {
         fail_handshake_and_wait();
@@ -448,7 +448,7 @@ static void handle_server_line(const char *line)
                    (pr = linebuf_next(&g_lb_peer, peer_line, sizeof(peer_line))) != LB_NONE) {
                 if (pr == LB_BAD) {
                     reset_peer_connection();
-                    conv_on_peer_closed(get_now_ms());
+                    conv_on_peer_closed(core_now_ms());
                     break;
                 }
                 conv_on_peer_line(peer_line);
@@ -558,11 +558,11 @@ int main(int argc, char *argv[])
     server_send("%s %s %u", MSG_LOGIN, g_my_nick, g_my_listen_port);
     server_send("%s %s", MSG_TAGS, g_my_tags);
     g_state = STATE_WAIT_MATCH;
-    g_next_ping_ms = get_now_ms();
-    g_last_server_rx_ms = get_now_ms();
+    g_next_ping_ms = core_now_ms();
+    g_last_server_rx_ms = core_now_ms();
 
     while (g_running) {
-        int64_t now_ms = get_now_ms();
+        int64_t now_ms = core_now_ms();
         int timeout_ms = conv_next_timeout_ms(now_ms);
 
         /* 處理連線握手逾時 */
@@ -631,7 +631,7 @@ int main(int argc, char *argv[])
             if (errno == EINTR) continue;
             break;
         }
-        conv_on_tick(get_now_ms());
+        conv_on_tick(core_now_ms());
         if (nready == 0) continue;
 
         /* 1. 優先處理 Server 訊息，確保狀態機先同步再 accept Peer */
@@ -646,7 +646,7 @@ int main(int argc, char *argv[])
                     break;
                 }
             } else {
-                g_last_server_rx_ms = get_now_ms();
+                g_last_server_rx_ms = core_now_ms();
                 for (size_t off = 0; off < (size_t)n && g_running; ) {
                     off += linebuf_feed(&g_lb_server, tmp + off, (size_t)n - off);
                     char line[LINE_BUF_SIZE];
@@ -758,7 +758,7 @@ int main(int argc, char *argv[])
                 } else {
                     reset_peer_connection();
                     if (g_state == STATE_SESSION_ACTIVE) {
-                        conv_on_peer_closed(get_now_ms());
+                        conv_on_peer_closed(core_now_ms());
                     }
                 }
             } else {
@@ -774,7 +774,7 @@ int main(int argc, char *argv[])
                             } else {
                                 reset_peer_connection();
                                 if (g_state == STATE_SESSION_ACTIVE) {
-                                    conv_on_peer_closed(get_now_ms());
+                                    conv_on_peer_closed(core_now_ms());
                                 }
                             }
                             break;

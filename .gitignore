@@ -61,3 +61,5 @@ server_tsan
 server_*.log
 test_game_bin
 test_rps_bin
+test_conv_game_bin
+test_match_bin
