@@ -30,6 +30,9 @@
 #define CORE_PRINTF(fmt_idx, arg_idx)
 #endif
 
+/* 回傳 CLOCK_MONOTONIC 的毫秒數 */
+int64_t core_now_ms(void);
+
 /* 送一則訊息給 peer。fmt 是 printf 風格；呼叫端不加結尾 '\n'，由 core 加。
  *   回傳 0：整行已寫出。
  *   回傳 -1：這則訊息沒有完整送出（寫到一半出錯時，對方可能已收到前半段，但那條連線已不可用），
