@@ -28,9 +28,6 @@ int match_pick(const struct match_cand cand[], int n,
 
     // 1. 在「至少有一個可配對對象」的人當中，選 seq 最小（等最久）的當 A
     for (int i = 0; i < n; i++) {
-        // 如果當前候選人的 seq 已經大於等於目前找到的最佳 A 的 seq，且我們想找等最久的（seq 最小），
-        // 為了效率，如果 i 的 seq 已經比當前 best_A 還大，它絕對不會是「等最久」的 A。
-        // 但由於外層我們要找有合法對象的人，還是要完整掃描。
         
         int has_valid_partner = 0;
         int local_best_B = -1;
@@ -39,9 +36,11 @@ int match_pick(const struct match_cand cand[], int n,
         for (int j = 0; j < n; j++) {
             if (i == j) continue;
 
-            // 檢查 (a) 共同標籤數 >= MATCH_MIN_COMMON
+            // 檢查 (a) 共同標籤數 >= 兩人 min_common 中較小的
             int common = count_common_tags(cand[i].tags, cand[j].tags);
-            if (common < MATCH_MIN_COMMON) {
+            int need = cand[i].min_common < cand[j].min_common
+                        ? cand[i].min_common : cand[j].min_common;
+            if (common < need) {
                 continue;
             }
 
@@ -63,7 +62,6 @@ int match_pick(const struct match_cand cand[], int n,
             }
         }
 
-        // 如果这个人有合法的配對對象，我們檢查他是否是「等最久（seq 最小）」的 A
         if (has_valid_partner) {
             if (cand[i].seq < min_A_seq) {
                 min_A_seq = cand[i].seq;
