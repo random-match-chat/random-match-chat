@@ -66,6 +66,16 @@ static struct termios g_orig_termios;
 static volatile sig_atomic_t g_termios_saved = 0;
 static int g_stdin_raw = 0;
 
+/* 壓力測試 Bot 模式狀態 */
+static int g_bot_mode = 0;
+static int g_bot_max_sec = 0;
+static int64_t g_bot_start_ms = 0;
+static int64_t g_bot_next_action_ms = 0;
+static int g_bot_msg_sent = 0;
+static int g_bot_msg_target = 3;
+static uint32_t g_bot_rng = 0;
+static volatile sig_atomic_t g_term_requested = 0;
+
 /* ===== 2. 終端機 Raw Mode 還原與輔助函式 ===== */
 static void restore_terminal_atexit(void)
 {
@@ -84,6 +94,28 @@ static void handle_sigint(int sig)
     }
     signal(SIGINT, SIG_DFL);
     raise(SIGINT);
+}
+
+static void handle_sigterm(int sig)
+{
+    (void)sig;
+    g_term_requested = 1;
+}
+
+static uint32_t bot_rand(void)
+{
+    uint32_t x = g_bot_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_bot_rng = x ? x : 0x9e3779b9u;
+    return g_bot_rng;
+}
+
+static void bot_schedule_next(int64_t now_ms, int base_ms, int jitter_ms)
+{
+    int offset = base_ms + (jitter_ms > 0 ? (int)(bot_rand() % (uint32_t)jitter_ms) : 0);
+    g_bot_next_action_ms = now_ms + offset;
 }
 
 int64_t core_now_ms(void)
@@ -441,6 +473,12 @@ static void handle_server_line(const char *line)
             linebuf_init(&g_lb_stdin);
             conv_start(g_is_host, g_peer_nick);
 
+            if (g_bot_mode) {
+                g_bot_msg_sent = 0;
+                g_bot_msg_target = 2 + (int)(bot_rand() % 3); /* 每場發 2~4 句後 /skip */
+                bot_schedule_next(core_now_ms(), 150, 250);
+            }
+
             /* 若對方在我們收到 CONNECTED 前已先送來對話訊息，依序補交給 conv */
             char peer_line[LINE_BUF_SIZE];
             int pr;
@@ -524,12 +562,26 @@ static void handle_peer_line(const char *line)
 int main(int argc, char *argv[])
 {
     if (argc < 5) {
-        fprintf(stderr, "用法: %s <server_ip> <server_port> <nick> <tags>\n", argv[0]);
+        fprintf(stderr, "用法: %s <server_ip> <server_port> <nick> <tags> [--bot [max_sec]]\n", argv[0]);
         return 1;
     }
     if (!proto_nick_valid(argv[3])) {
         fprintf(stderr, "錯誤: 暱稱格式不合法\n");
         return 1;
+    }
+
+    if (argc >= 6 && strcmp(argv[5], "--bot") == 0) {
+        g_bot_mode = 1;
+        if (argc >= 7) {
+            g_bot_max_sec = atoi(argv[6]);
+        }
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_sigterm;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; /* 確保 select() 收到 SIGTERM/SIGINT 時立即返回 EINTR */
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
     }
 
     memset(g_my_nick, 0, sizeof(g_my_nick));
@@ -561,8 +613,27 @@ int main(int argc, char *argv[])
     g_next_ping_ms = core_now_ms();
     g_last_server_rx_ms = core_now_ms();
 
+    if (g_bot_mode) {
+        g_bot_start_ms = core_now_ms();
+        g_bot_rng = (uint32_t)getpid() ^ (uint32_t)(g_bot_start_ms & 0xffffffffu);
+        if (g_bot_rng == 0) g_bot_rng = 123456789u;
+        g_bot_msg_target = 2 + (int)(bot_rand() % 3);
+        bot_schedule_next(g_bot_start_ms, 200, 300);
+    }
+
     while (g_running) {
         int64_t now_ms = core_now_ms();
+
+        if (g_term_requested) {
+            core_quit();
+            break;
+        }
+        if (g_bot_mode && g_bot_max_sec > 0 &&
+            (now_ms - g_bot_start_ms) >= (int64_t)g_bot_max_sec * 1000) {
+            core_quit();
+            break;
+        }
+
         int timeout_ms = conv_next_timeout_ms(now_ms);
 
         /* 處理連線握手逾時 */
@@ -591,6 +662,19 @@ int main(int argc, char *argv[])
         if (timeout_ms < 0 || ping_diff < timeout_ms) timeout_ms = ping_diff;
         if (timeout_ms < 0 || hb_diff < timeout_ms) timeout_ms = hb_diff;
 
+        if (g_bot_mode) {
+            if (g_bot_max_sec > 0) {
+                int64_t max_diff = (g_bot_start_ms + (int64_t)g_bot_max_sec * 1000) - now_ms;
+                int md = (max_diff <= 0) ? 0 : (max_diff > 2147483647LL ? 2147483647 : (int)max_diff);
+                if (timeout_ms < 0 || md < timeout_ms) timeout_ms = md;
+            }
+            if (g_state == STATE_SESSION_ACTIVE && g_bot_next_action_ms > 0) {
+                int bot_diff = (int)(g_bot_next_action_ms - now_ms);
+                if (bot_diff < 0) bot_diff = 0;
+                if (timeout_ms < 0 || bot_diff < timeout_ms) timeout_ms = bot_diff;
+            }
+        }
+
         struct timeval tv;
         struct timeval *ptv = NULL;
         if (timeout_ms >= 0) {
@@ -604,8 +688,10 @@ int main(int argc, char *argv[])
         FD_ZERO(&wset);
         int maxfd = -1;
 
-        FD_SET(STDIN_FILENO, &rset);
-        if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+        if (!g_bot_mode) {
+            FD_SET(STDIN_FILENO, &rset);
+            if (STDIN_FILENO > maxfd) maxfd = STDIN_FILENO;
+        }
 
         if (g_server_fd >= 0) {
             FD_SET(g_server_fd, &rset);
@@ -632,6 +718,25 @@ int main(int argc, char *argv[])
             break;
         }
         conv_on_tick(core_now_ms());
+
+        /* Bot 自動聊天與 /skip 輪轉 */
+        if (g_bot_mode && g_running && g_state == STATE_SESSION_ACTIVE) {
+            int64_t cur_ms = core_now_ms();
+            if (cur_ms >= g_bot_next_action_ms) {
+                if (g_bot_msg_sent < g_bot_msg_target) {
+                    char bot_line[64];
+                    snprintf(bot_line, sizeof(bot_line), "ping_from_%s_%d",
+                             g_my_nick, g_bot_msg_sent + 1);
+                    conv_on_stdin(bot_line);
+                    g_bot_msg_sent++;
+                    bot_schedule_next(cur_ms, 200, 300);
+                } else {
+                    g_bot_msg_sent = 0;
+                    conv_on_stdin("/skip");
+                }
+            }
+        }
+
         if (nready == 0) continue;
 
         /* 1. 優先處理 Server 訊息，確保狀態機先同步再 accept Peer */
@@ -692,7 +797,7 @@ int main(int argc, char *argv[])
         }
 
         /* 4. 處理 STDIN（支援逐鍵 raw mode 與一般逐行模式） */
-        if (FD_ISSET(STDIN_FILENO, &rset)) {
+        if (!g_bot_mode && FD_ISSET(STDIN_FILENO, &rset)) {
             char tmp[MAX_LINE];
             ssize_t n = read(STDIN_FILENO, tmp, sizeof(tmp));
             if (n <= 0) {
