@@ -243,6 +243,10 @@ void core_end_session(const char *reason)
         if (len > 0) write_all(g_peer_fd, bye_msg, (size_t)len);
     }
     reset_peer_connection();
+    if(g_server_fd < 0){
+        core_quit();
+        return;
+    }
 
     if (g_server_fd >= 0 && g_match_id > 0) {
         if (server_send("%s %u %s", MSG_DONE, g_match_id, reason) < 0) {
@@ -276,6 +280,19 @@ void core_quit(void)
         g_server_fd = -1;
     }
     g_running = 0;
+}
+
+static void on_server_lost(void)
+{
+    if(g_state == STATE_SESSION_ACTIVE){
+        close(g_server_fd);
+        g_server_fd = -1;
+        printf("與 Server 連線中斷，對話結束後程式會關閉\n");
+        fflush(stdout);
+    }else{
+        printf("與 Server 連線中斷\n");
+        core_quit();
+    }
 }
 
 /* ===== 4. Socket 建立與 P2P 連線發起 ===== */
@@ -574,22 +591,23 @@ int main(int argc, char *argv[])
                 if (timeout_ms < 0 || conn_diff < timeout_ms) timeout_ms = conn_diff;
             }
         }
-        if(now_ms - g_last_server_rx_ms >= HB_TIMEOUT_S * 1000){
-            printf("與 Server 連線中斷\n");
-            core_quit();
-            break;
-        }
-        if (now_ms >= g_next_ping_ms) {
-            if(server_send("%s", MSG_PING) < 0){
-                core_quit();
-                break;
+        if(g_server_fd >= 0){
+            if(now_ms - g_last_server_rx_ms >= HB_TIMEOUT_S * 1000){
+                on_server_lost();
+                continue;
             }
-            g_next_ping_ms = now_ms + HB_INTERVAL_S *1000;
+            if (now_ms >= g_next_ping_ms) {
+                if(server_send("%s", MSG_PING) < 0){
+                    on_server_lost();
+                    continue;
+                }
+                g_next_ping_ms = now_ms + HB_INTERVAL_S *1000;
+            }
+            int ping_diff = (int)(g_next_ping_ms - now_ms);
+            int hb_diff   = (int)(g_last_server_rx_ms + HB_TIMEOUT_S*1000 - now_ms);
+            if (timeout_ms < 0 || ping_diff < timeout_ms) timeout_ms = ping_diff;
+            if (timeout_ms < 0 || hb_diff < timeout_ms) timeout_ms = hb_diff;
         }
-        int ping_diff = (int)(g_next_ping_ms - now_ms);
-        int hb_diff   = (int)(g_last_server_rx_ms + HB_TIMEOUT_S*1000 - now_ms);
-        if (timeout_ms < 0 || ping_diff < timeout_ms) timeout_ms = ping_diff;
-        if (timeout_ms < 0 || hb_diff < timeout_ms) timeout_ms = hb_diff;
 
         struct timeval tv;
         struct timeval *ptv = NULL;
@@ -641,9 +659,7 @@ int main(int argc, char *argv[])
             if (n <= 0) {
                 if (n < 0 && errno == EINTR) {
                 } else {
-                    printf("與 Server 連線中斷\n");
-                    core_quit();
-                    break;
+                    on_server_lost();
                 }
             } else {
                 g_last_server_rx_ms = core_now_ms();
