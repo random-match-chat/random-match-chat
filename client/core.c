@@ -183,12 +183,11 @@ static void fail_handshake_and_wait(void)
 }
 
 static void set_peer_keepalive(int fd){
-    int flag;
-    unsigned int timeout_flag;
-    flag = 1;
+    int flag = 1;
     if(setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag)) < 0){
         perror("keepalive");
     }
+#ifdef __linux__
     flag = P2P_KEEPIDLE_S;
     if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &flag, sizeof(flag)) < 0){
         perror("tcp keepidle");
@@ -201,10 +200,32 @@ static void set_peer_keepalive(int fd){
     if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &flag, sizeof(flag)) < 0){
         perror("tcp keepcnt");
     }
-    timeout_flag = P2P_USER_TIMEOUT_MS;
+#ifdef TCP_USER_TIMEOUT
+    unsigned int timeout_flag = P2P_USER_TIMEOUT_MS;
     if(setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_flag, sizeof(timeout_flag)) < 0){
         perror("tcp user timeout");
     }
+#endif
+#elif defined(__APPLE__)
+#ifdef TCP_KEEPALIVE
+    flag = P2P_KEEPIDLE_S;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &flag, sizeof(flag)) < 0){
+        perror("tcp keepalive");
+    }
+#endif
+#ifdef TCP_KEEPINTVL
+    flag = P2P_KEEPINTVL_S;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &flag, sizeof(flag)) < 0){
+        perror("tcp keepintvl");
+    }
+#endif
+#ifdef TCP_KEEPCNT
+    flag = P2P_KEEPCNT;
+    if(setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &flag, sizeof(flag)) < 0){
+        perror("tcp keepcnt");
+    }
+#endif
+#endif
 }
 
 /* ===== 3. client/core.h API 實作 ===== */
