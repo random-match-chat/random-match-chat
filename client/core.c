@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <termios.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -658,8 +659,37 @@ int main(int argc, char *argv[])
         }
     }
 
+    core_set_stdin_raw(0);
     if (g_listen_fd >= 0) close(g_listen_fd);
     if (g_peer_fd >= 0) close(g_peer_fd);
     if (g_server_fd >= 0) close(g_server_fd);
     return 0;
 }
+
+static struct termios g_orig_termios;
+static int g_stdin_raw_active = 0;
+
+void core_set_stdin_raw(int on)
+{
+    if (on) {
+        if (g_stdin_raw_active) {
+            return;
+        }
+        if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
+            struct termios raw = g_orig_termios;
+            raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+            raw.c_cc[VMIN] = 1;
+            raw.c_cc[VTIME] = 0;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                g_stdin_raw_active = 1;
+            }
+        }
+    } else {
+        if (!g_stdin_raw_active) {
+            return;
+        }
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
+        g_stdin_raw_active = 0;
+    }
+}
+

@@ -16,8 +16,8 @@ CLIENT_BIN = client_app
 SERVER_BIN = server_app
 TEST_C4_BIN = test_c4_bin
 
-COMMON_OBJS = common/linebuf.o common/round_vote.o
-CLIENT_OBJS = client/core.o client/conv.o client/round_vote_p2p.o games/game.o games/rps.o games/c4.o games/c4_board.o games/tug.o $(COMMON_OBJS)
+COMMON_OBJS = common/linebuf.o
+CLIENT_OBJS = client/core.o client/conv.o games/game.o games/c4.o games/c4_board.o $(COMMON_OBJS)
 SERVER_OBJS = server/server.o server/match.o $(COMMON_OBJS)
 
 CLEANFILES = $(CLIENT_BIN) $(SERVER_BIN) $(TEST_C4_BIN) *.o */*.o
