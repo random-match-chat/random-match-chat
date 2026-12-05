@@ -70,7 +70,6 @@ void rv_p2p_start_round(struct rv_p2p_state *st, int round_num, int64_t duration
 
     st->active = 1;
     st->result_sent = 0;
-    st->last_action = CONTINUE_ACTION_NONE;
     st->ctx.vstatus = VOTE_CLOSED;
     st->ctx.vote_deadline_ms = -1;
     rv_round_start(&st->ctx, round_num, duration_ms, now_ms);
@@ -176,7 +175,6 @@ int rv_p2p_on_peer(struct rv_p2p_state *st, const char *name, const char *args, 
         if (args && sscanf(args, "%d %lld%n", &rnum, &dur, &n) == 2 && args[n] == '\0' && rnum >= 1 && dur >= 0) {
             st->active = 1;
             st->result_sent = 0;
-            st->last_action = CONTINUE_ACTION_NONE;
             st->ctx.vstatus = VOTE_CLOSED;
             st->ctx.vote_deadline_ms = -1;
             rv_round_start(&st->ctx, rnum, (int64_t)dur, now_ms);
