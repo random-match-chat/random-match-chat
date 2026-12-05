@@ -6,15 +6,16 @@ CLIENT_BIN = client_app
 SERVER_BIN = server_app
 TEST_GAME_BIN = test_game_bin
 TEST_RPS_BIN = test_rps_bin
+TEST_C4_BIN = test_c4_bin
 TEST_MATCH_BIN = test_match_bin
 TEST_CONV_BIN = test_conv_game_bin
 
 COMMON_OBJS = common/linebuf.o
-CLIENT_OBJS = client/core.o client/conv.o games/game.o games/rps.o games/tug.o $(COMMON_OBJS)
+CLIENT_OBJS = client/core.o client/conv.o games/game.o games/rps.o games/c4.o games/c4_board.o games/tug.o $(COMMON_OBJS)
 SERVER_OBJS = server/server.o server/match.o $(COMMON_OBJS)
 
-CLEANFILES = $(CLIENT_BIN) $(SERVER_BIN) $(TEST_GAME_BIN) $(TEST_RPS_BIN) $(TEST_CONV_BIN) $(TEST_MATCH_BIN) *.o */*.o
-.PHONY: all clean test_game test_rps test_conv_game test_match
+CLEANFILES = $(CLIENT_BIN) $(SERVER_BIN) $(TEST_GAME_BIN) $(TEST_RPS_BIN) $(TEST_C4_BIN) $(TEST_CONV_BIN) $(TEST_MATCH_BIN) *.o */*.o
+.PHONY: all clean test_game test_rps test_c4 test_conv_game test_match
 
 all: $(CLIENT_BIN) $(SERVER_BIN)
 
@@ -35,6 +36,12 @@ test_rps: $(TEST_RPS_BIN)
 
 $(TEST_RPS_BIN): test/test_rps.c games/rps.c games/game.h
 	$(CC) $(CFLAGS) -o $@ test/test_rps.c games/rps.c -lcrypto
+
+test_c4: $(TEST_C4_BIN)
+	./$(TEST_C4_BIN)
+
+$(TEST_C4_BIN): test/test_c4.c games/c4_board.c games/c4_board.h
+	$(CC) $(CFLAGS) -o $@ test/test_c4.c games/c4_board.c
 
 test_match: $(TEST_MATCH_BIN)
 	./$(TEST_MATCH_BIN)
