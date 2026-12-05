@@ -65,6 +65,17 @@ test_conv_game: $(TEST_CONV_BIN)
 $(TEST_CONV_BIN): test/test_conv_game.c client/conv.c client/conv.h client/core.h client/round_vote_p2p.c client/round_vote_p2p.h common/round_vote.c common/round_vote.h games/game.h
 	$(CC) $(CFLAGS) -o $@ test/test_conv_game.c client/conv.c client/round_vote_p2p.c common/round_vote.c $(LDFLAGS)
 
+TEST_RV_BIN = test_round_vote_bin
+
+CLEANFILES = $(CLIENT_BIN) $(SERVER_BIN) $(TEST_GAME_BIN) $(TEST_RPS_BIN) $(TEST_C4_BIN) $(TEST_CONV_BIN) $(TEST_MATCH_BIN) $(TEST_RV_BIN) *.o */*.o
+.PHONY: all clean test_game test_rps test_c4 test_conv_game test_match test_round_vote
+
+test_round_vote: $(TEST_RV_BIN)
+	./$(TEST_RV_BIN)
+
+$(TEST_RV_BIN): test/test_round_vote.c client/round_vote_p2p.c client/round_vote_p2p.h common/round_vote.c common/round_vote.h client/core.h common/protocol.h
+	$(CC) $(CFLAGS) -o $@ test/test_round_vote.c client/round_vote_p2p.c common/round_vote.c $(LDFLAGS)
+
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
