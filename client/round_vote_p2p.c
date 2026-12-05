@@ -1,11 +1,9 @@
 #include "client/round_vote_p2p.h"
+#include "client/core.h"
 #include "common/protocol.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* 專案裡實際送出 P2P 訊息的函式（如名稱不同請改為專案對應函式） */
-extern int peer_send(const char *line);
 
 static void apply_continue_result(struct rv_p2p_state *st, int64_t now_ms) {
     if (!st || st->result_sent) return;
@@ -22,9 +20,7 @@ static void apply_continue_result(struct rv_p2p_state *st, int64_t now_ms) {
     }
 
     st->result_sent = 1;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s %s", MSG_RESULT, wire);
-    peer_send(buf);
+    peer_send("%s %s", MSG_RESULT, wire);
 
     if (st->ctx.vstatus == VOTE_PASSED) {
         printf("[續聊] 雙方都同意續聊，進入下一回合！\n");
@@ -69,9 +65,7 @@ void rv_p2p_start_round(struct rv_p2p_state *st, int round_num, int64_t duration
     st->last_action = CONTINUE_ACTION_NONE;
     rv_round_start(&st->ctx, round_num, duration_ms, now_ms);
 
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s %d %lld", MSG_ROUND_START, round_num, (long long)duration_ms);
-    peer_send(buf);
+    peer_send("%s %d %lld", MSG_ROUND_START, round_num, (long long)duration_ms);
     printf("[回合] 第 %d 回合開始（限時 %lld ms）\n", round_num, (long long)duration_ms);
     fflush(stdout);
 }
@@ -79,9 +73,7 @@ void rv_p2p_start_round(struct rv_p2p_state *st, int round_num, int64_t duration
 void rv_p2p_pause_round(struct rv_p2p_state *st, int64_t now_ms) {
     if (!st) return;
     if (rv_round_pause(&st->ctx, now_ms) == 0) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s %lld", MSG_ROUND_PAUSE, (long long)st->ctx.remaining_ms);
-        peer_send(buf);
+        peer_send("%s %lld", MSG_ROUND_PAUSE, (long long)st->ctx.remaining_ms);
         printf("[回合] 已暫停，剩餘 %lld ms\n", (long long)st->ctx.remaining_ms);
         fflush(stdout);
     }
@@ -90,9 +82,7 @@ void rv_p2p_pause_round(struct rv_p2p_state *st, int64_t now_ms) {
 void rv_p2p_resume_round(struct rv_p2p_state *st, int64_t now_ms) {
     if (!st) return;
     if (rv_round_resume(&st->ctx, now_ms) == 0) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "%s %lld", MSG_ROUND_RESUME, (long long)st->ctx.remaining_ms);
-        peer_send(buf);
+        peer_send("%s %lld", MSG_ROUND_RESUME, (long long)st->ctx.remaining_ms);
         printf("[回合] 已恢復，剩餘 %lld ms\n", (long long)st->ctx.remaining_ms);
         fflush(stdout);
     }
@@ -101,9 +91,7 @@ void rv_p2p_resume_round(struct rv_p2p_state *st, int64_t now_ms) {
 void rv_p2p_end_round(struct rv_p2p_state *st) {
     if (!st) return;
     rv_round_end(&st->ctx);
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s %d", MSG_ROUND_END, st->ctx.round_num);
-    peer_send(buf);
+    peer_send("%s %d", MSG_ROUND_END, st->ctx.round_num);
     printf("[回合] 第 %d 回合結束\n", st->ctx.round_num);
     fflush(stdout);
 }
@@ -115,7 +103,7 @@ void rv_p2p_open_continue_vote(struct rv_p2p_state *st, int64_t duration_ms, int
     st->result_sent = 0;
     st->last_action = CONTINUE_ACTION_NONE;
     rv_vote_open(&st->ctx, dur, now_ms);
-    printf("[續聊] 是否要續聊？請輸入 yes 或 no（限時 %lld ms）\n", (long long)dur);
+    printf("[續聊] 是否要續聊？請輸入 /vote yes 或 /vote no（限時 %lld ms）\n", (long long)dur);
     fflush(stdout);
 }
 
@@ -123,9 +111,7 @@ void rv_p2p_cast_continue_vote(struct rv_p2p_state *st, enum vote_choice c, int6
     if (!st || st->ctx.vstatus != VOTE_OPEN) return;
     if (c != VOTE_YES && c != VOTE_NO) return;
 
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s %s", MSG_VOTE, (c == VOTE_YES) ? "yes" : "no");
-    peer_send(buf);
+    peer_send("%s %s", MSG_VOTE, (c == VOTE_YES) ? "yes" : "no");
 
     if (rv_vote_cast(&st->ctx, 0, c)) {
         apply_continue_result(st, now_ms);
