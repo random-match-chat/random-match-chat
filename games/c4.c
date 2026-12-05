@@ -115,7 +115,7 @@ static void c4_op_on_stdin(const char *input, int64_t now_ms) {
 
     char buf[128];
     snprintf(buf, sizeof(buf), "%s %u %d", MSG_C4_MOVE, g_c4.game_id, col);
-    if (peer_send(buf) == -1) {
+    if (peer_send("%s", buf) == -1) {
         printf("傳送落子訊息失敗\n");
         fflush(stdout);
         return;
