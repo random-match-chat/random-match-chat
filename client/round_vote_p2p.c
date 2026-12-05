@@ -103,7 +103,7 @@ void rv_p2p_open_continue_vote(struct rv_p2p_state *st, int64_t duration_ms, int
     st->result_sent = 0;
     st->last_action = CONTINUE_ACTION_NONE;
     rv_vote_open(&st->ctx, dur, now_ms);
-    printf("[續聊] 是否要續聊？請輸入 /vote yes 或 /vote no（限時 %lld ms）\n", (long long)dur);
+    printf("[續聊] 是否要續聊？請輸入 yes 或 no（限時 %lld ms）\n", (long long)dur);
     fflush(stdout);
 }
 
