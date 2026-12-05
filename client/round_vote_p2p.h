@@ -12,6 +12,7 @@ enum continue_action {
 
 struct rv_p2p_state {
     int active;
+    int is_host;
     struct round_vote_ctx ctx;
     int64_t default_round_ms;
     int64_t default_vote_ms;
@@ -19,13 +20,17 @@ struct rv_p2p_state {
     enum continue_action last_action;
 };
 
-void rv_p2p_init(struct rv_p2p_state *st, int64_t default_round_ms, int64_t default_vote_ms);
+void rv_p2p_init(struct rv_p2p_state *st, int is_host, int64_t default_round_ms, int64_t default_vote_ms);
 void rv_p2p_reset(struct rv_p2p_state *st);
 
 void rv_p2p_start_round(struct rv_p2p_state *st, int round_num, int64_t duration_ms, int64_t now_ms);
 void rv_p2p_pause_round(struct rv_p2p_state *st, int64_t now_ms);
 void rv_p2p_resume_round(struct rv_p2p_state *st, int64_t now_ms);
 void rv_p2p_end_round(struct rv_p2p_state *st);
+
+/* 遊戲開始／結束時自動暫停與恢復回合計時 */
+void rv_p2p_on_game_start(struct rv_p2p_state *st, int64_t now_ms);
+void rv_p2p_on_game_end(struct rv_p2p_state *st, int64_t now_ms);
 
 void rv_p2p_open_continue_vote(struct rv_p2p_state *st, int64_t duration_ms, int64_t now_ms);
 void rv_p2p_cast_continue_vote(struct rv_p2p_state *st, enum vote_choice c, int64_t now_ms);
