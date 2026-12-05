@@ -5,6 +5,7 @@
 #include "conv.h"
 #include "core.h"
 #include "client/round_vote_p2p.h"
+#include "common/protocol.h"
 #include "games/game.h"
 #include <stdio.h>
 #include <string.h>
@@ -17,13 +18,10 @@ typedef enum {
 
 static ConvState current_state = CONV_IDLE;
 static int stored_is_host = 0;
-static char stored_peer_nick[256];
+static int was_game_active = 0;
+static char stored_peer_nick[NICK_BUF_SIZE];
 static int64_t confirm_expiry_ms = 0;
 static struct rv_p2p_state rv_state;
-
-#ifndef CONFIRM_WAIT_MS
-#define CONFIRM_WAIT_MS 2000
-#endif
 
 #ifndef DEFAULT_ROUND_MS
 #define DEFAULT_ROUND_MS 60000
@@ -33,10 +31,22 @@ static struct rv_p2p_state rv_state;
 #define DEFAULT_VOTE_MS 15000
 #endif
 
+static void sync_game_pause_state(int64_t now_ms) {
+    int active = game_active();
+    if (active && !was_game_active) {
+        was_game_active = 1;
+        rv_p2p_on_game_start(&rv_state, now_ms);
+    } else if (!active && was_game_active) {
+        was_game_active = 0;
+        rv_p2p_on_game_end(&rv_state, now_ms);
+    }
+}
+
 /* core 收到 CONNECTED 之後呼叫，一場對話開始：IDLE → CHATTING。 */
 void conv_start(int is_host, const char *peer_nick) {
     current_state = CONV_CHATTING;
-    stored_is_host = is_host;
+    stored_is_host = is_host ? 1 : 0;
+    was_game_active = 0;
     if (peer_nick) {
         strncpy(stored_peer_nick, peer_nick, sizeof(stored_peer_nick) - 1);
         stored_peer_nick[sizeof(stored_peer_nick) - 1] = '\0';
@@ -45,12 +55,12 @@ void conv_start(int is_host, const char *peer_nick) {
     }
 
     int64_t now_ms = core_now_ms();
-    rv_p2p_init(&rv_state, DEFAULT_ROUND_MS, DEFAULT_VOTE_MS);
-    if (is_host) {
+    rv_p2p_init(&rv_state, stored_is_host, DEFAULT_ROUND_MS, DEFAULT_VOTE_MS);
+    if (stored_is_host) {
         rv_p2p_start_round(&rv_state, 1, rv_state.default_round_ms, now_ms);
     }
 
-    game_session_start(is_host);
+    game_session_start(stored_is_host);
 }
 
 /* 使用者在鍵盤輸入一行。 */
@@ -59,25 +69,31 @@ void conv_on_stdin(const char *line) {
 
     if (current_state == CONV_CHATTING) {
         int64_t now_ms = core_now_ms();
-        if (game_on_stdin(line, now_ms)) return;
+        if (game_on_stdin(line, now_ms)) {
+            sync_game_pause_state(now_ms);
+            return;
+        }
+        sync_game_pause_state(now_ms);
 
-        /* 續聊表態開啟時，直接輸入 yes 或 no 即完成表態（不再當成一般聊天送出） */
+        /* 續聊表態開啟時，支援輸入 yes / /yes 或 no / /no 完成表態 */
         if (rv_state.ctx.vstatus == VOTE_OPEN) {
-            if (strcmp(line, "yes") == 0) {
+            if (strcmp(line, "yes") == 0 || strcmp(line, "/yes") == 0) {
                 rv_p2p_cast_continue_vote(&rv_state, VOTE_YES, now_ms);
                 if (rv_state.last_action == CONTINUE_ACTION_END_CHAT) {
                     rv_state.last_action = CONTINUE_ACTION_NONE;
                     current_state = CONV_IDLE;
+                    was_game_active = 0;
                     rv_p2p_reset(&rv_state);
                     game_on_local_exit();
                     core_end_session(DONE_SKIP);
                 }
                 return;
-            } else if (strcmp(line, "no") == 0) {
+            } else if (strcmp(line, "no") == 0 || strcmp(line, "/no") == 0) {
                 rv_p2p_cast_continue_vote(&rv_state, VOTE_NO, now_ms);
                 if (rv_state.last_action == CONTINUE_ACTION_END_CHAT) {
                     rv_state.last_action = CONTINUE_ACTION_NONE;
                     current_state = CONV_IDLE;
+                    was_game_active = 0;
                     rv_p2p_reset(&rv_state);
                     game_on_local_exit();
                     core_end_session(DONE_SKIP);
@@ -89,12 +105,14 @@ void conv_on_stdin(const char *line) {
         if (line[0] == '/') {
             if (strcmp(line, "/skip") == 0) {
                 current_state = CONV_IDLE;
+                was_game_active = 0;
                 rv_p2p_reset(&rv_state);
                 game_on_local_exit();
                 core_end_session(DONE_SKIP);
                 return;
             } else if (strcmp(line, "/quit") == 0) {
                 current_state = CONV_IDLE;
+                was_game_active = 0;
                 rv_p2p_reset(&rv_state);
                 game_on_local_exit();
                 core_quit();
@@ -115,12 +133,7 @@ void conv_on_stdin(const char *line) {
             }
         } else {
             size_t len = strlen(line);
-            #ifdef MAX_CHAT_TEXT
-            if (len > MAX_CHAT_TEXT)
-            #else
-            if (len > 506) 
-            #endif
-            {
+            if (len > MAX_CHAT_TEXT) {
                 printf("太長\n");
                 fflush(stdout);
                 return;
@@ -134,6 +147,7 @@ void conv_on_stdin(const char *line) {
     } else if (current_state == CONV_CONFIRMING) {
         if (strcmp(line, "/quit") == 0) {
             current_state = CONV_IDLE;
+            was_game_active = 0;
             rv_p2p_reset(&rv_state);
             core_quit();
             return;
@@ -148,7 +162,11 @@ void conv_on_stdin(const char *line) {
 void conv_on_peer_line(const char *line) {
     if (!line) return;
     int64_t now_ms = core_now_ms();
-    if (game_on_peer_line(line, now_ms)) return;
+    if (game_on_peer_line(line, now_ms)) {
+        sync_game_pause_state(now_ms);
+        return;
+    }
+    sync_game_pause_state(now_ms);
 
     /* 拆分指令名稱與參數交給限時回合／續聊表態模組 */
     char cmd[32];
@@ -172,6 +190,7 @@ void conv_on_peer_line(const char *line) {
         if (rv_state.last_action == CONTINUE_ACTION_END_CHAT) {
             rv_state.last_action = CONTINUE_ACTION_NONE;
             current_state = CONV_IDLE;
+            was_game_active = 0;
             rv_p2p_reset(&rv_state);
             game_on_local_exit();
             core_end_session(DONE_SKIP);
@@ -186,6 +205,7 @@ void conv_on_peer_line(const char *line) {
         printf("對方結束了對話\n");
         fflush(stdout);
         current_state = CONV_IDLE;
+        was_game_active = 0;
         rv_p2p_reset(&rv_state);
         game_on_peer_gone();
         core_end_session(DONE_PEER_BYE);
@@ -196,6 +216,7 @@ void conv_on_peer_line(const char *line) {
 void conv_on_peer_closed(int64_t now_ms) {
     current_state = CONV_CONFIRMING;
     confirm_expiry_ms = now_ms + CONFIRM_WAIT_MS;
+    was_game_active = 0;
     rv_p2p_reset(&rv_state);
     game_on_peer_gone();
 }
@@ -206,6 +227,7 @@ void conv_on_peer_offline(void) {
         printf("對方已離線\n");
         fflush(stdout);
         current_state = CONV_IDLE;
+        was_game_active = 0;
         rv_p2p_reset(&rv_state);
         game_on_peer_gone();
         core_end_session(DONE_PEER_OFFLINE);
@@ -216,10 +238,12 @@ void conv_on_peer_offline(void) {
 void conv_on_tick(int64_t now_ms) {
     if (current_state == CONV_CHATTING) {
         game_on_tick(now_ms);
+        sync_game_pause_state(now_ms);
         rv_p2p_on_tick(&rv_state, now_ms);
         if (rv_state.last_action == CONTINUE_ACTION_END_CHAT) {
             rv_state.last_action = CONTINUE_ACTION_NONE;
             current_state = CONV_IDLE;
+            was_game_active = 0;
             rv_p2p_reset(&rv_state);
             game_on_local_exit();
             core_end_session(DONE_SKIP);
@@ -231,6 +255,7 @@ void conv_on_tick(int64_t now_ms) {
             printf("連線中斷\n");
             fflush(stdout);
             current_state = CONV_IDLE;
+            was_game_active = 0;
             rv_p2p_reset(&rv_state);
             core_end_session(DONE_PEER_LOST);
         }
