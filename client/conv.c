@@ -54,13 +54,13 @@ void conv_start(int is_host, const char *peer_nick) {
         stored_peer_nick[0] = '\0';
     }
 
+    game_session_start(stored_is_host);
+
     int64_t now_ms = core_now_ms();
     rv_p2p_init(&rv_state, stored_is_host, DEFAULT_ROUND_MS, DEFAULT_VOTE_MS);
     if (stored_is_host) {
         rv_p2p_start_round(&rv_state, 1, rv_state.default_round_ms, now_ms);
     }
-
-    game_session_start(stored_is_host);
 }
 
 /* 使用者在鍵盤輸入一行。 */
