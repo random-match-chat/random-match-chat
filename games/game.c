@@ -442,3 +442,20 @@ int game_active(void)
 {
     return g.st == ST_PLAYING;
 }
+static void stub_c4_start(const struct game_start *s) { (void)s; game_abort(GAME_ABORT_ERROR); }
+static void stub_c4_stdin(const char *in, int64_t ms) { (void)in; (void)ms; }
+static void stub_c4_peer(const char *n, const char *a, int64_t ms) { (void)n; (void)a; (void)ms; }
+static void stub_c4_tick(int64_t ms) { (void)ms; }
+static int  stub_c4_timeout(int64_t ms) { (void)ms; return -1; }
+static void stub_c4_end(const struct game_end *e) { (void)e; }
+
+__attribute__((weak)) const struct game_ops c4_ops = {
+    .type = GAME_TYPE_C4,
+    .raw_input = 0,
+    .on_start = stub_c4_start,
+    .on_stdin = stub_c4_stdin,
+    .on_peer = stub_c4_peer,
+    .on_tick = stub_c4_tick,
+    .next_timeout_ms = stub_c4_timeout,
+    .on_end = stub_c4_end
+};
