@@ -442,3 +442,5 @@ int game_active(void)
 {
     return g.st == ST_PLAYING;
 }
+const struct game_ops rps_ops __attribute__((weak)) = {0};
+const struct game_ops tug_ops __attribute__((weak)) = {0};
