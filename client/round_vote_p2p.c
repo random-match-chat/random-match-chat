@@ -139,9 +139,9 @@ int rv_p2p_on_peer(struct rv_p2p_state *st, const char *name, const char *args, 
     } else if (strcmp(name, MSG_ROUND_PAUSE) == 0) {
         long long rem = 0;
         if (args && sscanf(args, "%lld", &rem) == 1 && rem >= 0) {
-            st->ctx.remaining_ms = (int64_t)rem;
-            st->ctx.deadline_ms = -1;
-            st->ctx.rstate = ROUND_PAUSED;
+            st->ctx.deadline_ms = now_ms + (int64_t)rem;
+            st->ctx.rstate = ROUND_RUNNING;
+            rv_round_pause(&st->ctx, now_ms);
             printf("[回合] 對方暫停回合，剩餘 %lld ms\n", rem);
             fflush(stdout);
             return 1;
@@ -188,9 +188,11 @@ int rv_p2p_on_peer(struct rv_p2p_state *st, const char *name, const char *args, 
             st->ctx.vote_deadline_ms = -1;
             st->result_sent = 1;
             st->last_action = CONTINUE_ACTION_NEXT_ROUND;
-            printf("[續聊] 雙方同意續聊，進入下一回合！\n");
-            fflush(stdout);
-            rv_p2p_start_round(st, st->ctx.round_num + 1, st->default_round_ms, now_ms);
+            if (st->ctx.rstate != ROUND_RUNNING) {
+                printf("[續聊] 雙方同意續聊，進入下一回合！\n");
+                fflush(stdout);
+                rv_p2p_start_round(st, st->ctx.round_num + 1, st->default_round_ms, now_ms);
+            }
         } else if (strcmp(args, "reject") == 0 || strcmp(args, "timeout") == 0) {
             st->ctx.vstatus = (strcmp(args, "reject") == 0) ? VOTE_REJECTED : VOTE_TIMEOUT;
             st->ctx.vote_deadline_ms = -1;
