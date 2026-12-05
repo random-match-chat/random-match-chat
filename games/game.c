@@ -1,513 +1,444 @@
 #include "games/game.h"
 #include "client/core.h"
-
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
-typedef enum {
-    GSTATE_IDLE = 0,
-    GSTATE_INVITING,
-    GSTATE_INVITED,
-    GSTATE_PLAYING
-} GameFwState;
+extern const struct game_ops rps_ops __attribute__((weak));
+extern const struct game_ops c4_ops  __attribute__((weak));
+extern const struct game_ops tug_ops __attribute__((weak));
 
-static GameFwState g_state = GSTATE_IDLE;
-static int g_is_host = 0;
-static uint32_t g_next_seq = 0;
-static uint32_t g_game_id = 0;
-static int g_i_invited = 0;
-static int64_t g_invite_deadline_ms = 0;
-static const struct game_ops *g_active_ops = NULL;
-static int g_in_end_callback = 0;
+enum state { ST_IDLE, ST_INVITING, ST_INVITED, ST_PLAYING };
+
+static struct {
+    enum state st;
+    int is_host;
+    uint32_t seq;               /* 這個 session 已發出的邀請數 */
+    uint32_t game_id;
+    const struct game_ops *ops;
+    int i_invited;
+    int64_t deadline_ms;
+} g;
+
+/* ---- helpers ---- */
+static void enter_playing(int64_t now_ms);
+static void on_game_msg(const char *line, int64_t now_ms);
 
 static const struct game_ops *find_ops(const char *type)
 {
-    if (strcmp(type, GAME_TYPE_C4) == 0) {
+    if(strcmp(type, GAME_TYPE_RPS) == 0){
+        return &rps_ops;
+    }else if (strcmp(type, GAME_TYPE_C4) == 0){
         return &c4_ops;
+    }else if (strcmp(type, GAME_TYPE_TUG) == 0){
+        return &tug_ops;
     }
     return NULL;
 }
 
-static uint32_t alloc_game_id(void)
+static uint32_t new_game_id(void)
 {
-    g_next_seq++;
-    uint32_t id = g_next_seq * 2u;
-    if (!g_is_host) {
-        id += 1u;
-    }
-    if (id == 0u) {
-        id = g_is_host ? 2u : 1u;
-    }
+    uint32_t id;
+    g.seq ++;
+    id = 2 * g.seq + (g.is_host ? 0 : 1);
     return id;
 }
 
-static void clear_invite_state(void)
+static const char *cmd_to_type(const char *line)
 {
-    g_game_id = 0;
-    g_i_invited = 0;
-    g_invite_deadline_ms = 0;
-    g_active_ops = NULL;
+    if(strcmp(line, "/rps") == 0){
+        return GAME_TYPE_RPS;
+    }else if (strcmp(line, "/c4") == 0){
+        return GAME_TYPE_C4;
+    }else if (strcmp(line, "/tug") == 0){
+        return GAME_TYPE_TUG;
+    }
+    return NULL;
 }
 
-static void finish_playing(enum game_end_cause cause,
-                           enum game_outcome outcome,
-                           const char *reason)
+static int is_game_msg(const char *name)
 {
-    if (g_state != GSTATE_PLAYING || g_in_end_callback) {
+    const char *prefix[4] = {"GAME_", "RPS_", "C4_", "TUG_"};
+    for (int i = 0; i < 4; i++){
+        if(strncmp(name, prefix[i], strlen(prefix[i])) == 0){
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void on_invite(const char *line, int64_t now_ms)
+{
+    uint32_t id;
+    char type[16];
+    if(sscanf(line, "%*s %u %15s", &id, type) != 2){
         return;
     }
-    g_in_end_callback = 1;
-    const struct game_ops *ops = g_active_ops;
-    g_state = GSTATE_IDLE;
-    g_game_id = 0;
-    g_i_invited = 0;
-    g_invite_deadline_ms = 0;
-    g_active_ops = NULL;
+    switch(g.st){
+        case ST_INVITING:{
+            if(g.is_host) return;
+            g.st = ST_IDLE;
+        }
+        /* fall through */
+        case ST_IDLE:{
+            const struct game_ops *ops;
+            ops = find_ops(type);
+            if(ops == NULL){
+                peer_send("%s %u", MSG_GAME_REJECT, id);
+                return;
+            }
+            g.st = ST_INVITED;
+            g.game_id = id;
+            g.ops = ops;
+            g.i_invited = 0;
+            g.deadline_ms = now_ms + GAME_INVITE_TIMEOUT_MS;
+            printf("對方邀請你玩 %s，/y 接受，/n 拒絕\n", type);
+            fflush(stdout);
+            return;
+        }
+        case ST_INVITED:{
+            peer_send("%s %u", MSG_GAME_REJECT, id);
+            return;
+        }
+        case ST_PLAYING:{
+            peer_send("%s %u", MSG_GAME_REJECT, id);
+            return;
+        }
+        default: 
+            return;
+    }
+}
 
-    if (ops && ops->raw_input) {
+static void on_accept(const char *line, int64_t now_ms)
+{
+    (void)now_ms;
+    uint32_t id;
+    if(sscanf(line, "%*s %u", &id) != 1){
+        return;
+    }
+    switch(g.st){
+        case ST_INVITING:{
+            if(g.game_id != id) return;
+            enter_playing(now_ms);
+            return;
+        }
+        case ST_IDLE:{
+            peer_send("%s %u %s", MSG_GAME_ABORT, id, GAME_ABORT_ERROR);
+            return;
+        }
+        default:    
+            return;
+    }
+}
+
+static void on_reject(const char *line, int64_t now_ms)
+{
+    (void)now_ms;
+    uint32_t id;
+    if(sscanf(line, "%*s %u", &id) != 1){
+        return;
+    }
+    switch(g.st){
+        case ST_INVITING:{
+            if(g.game_id != id) return;
+            g.st = ST_IDLE;
+            printf("對方拒絕\n");
+            fflush(stdout);
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+static void enter_playing(int64_t now_ms)
+{
+    g.st = ST_PLAYING;
+    if(g.ops->raw_input) core_set_stdin_raw(1);
+    struct game_start start;
+    start.game_id = g.game_id;
+    start.is_host = g.is_host;
+    start.i_invited = g.i_invited;
+    start.now_ms = now_ms;
+    g.ops->on_start(&start);
+}
+
+static void on_game_msg(const char *line, int64_t now_ms)
+{
+    char name[32];
+    uint32_t id;
+    int n = 0;
+
+    if(g.st != ST_PLAYING) return;
+    size_t len = strlen(g.ops->type);
+    if(sscanf(line, "%31s %u %n", name, &id, &n) < 2){
+        return;
+    }
+    if(strncasecmp(name, g.ops->type, len) != 0 || name[len] != '_'){
+        return;
+    }
+    if(id != g.game_id) return;
+    const char *args = line + n;
+    g.ops->on_peer(name, args, now_ms);
+}
+
+static void print_abort_result(const char *reason, enum game_outcome outcome){
+    if(reason == NULL){
+        return;
+    }
+    else if(strcmp(reason, GAME_ABORT_RESIGN) == 0){
+        if(outcome == GAME_OUTCOME_LOSE)printf("你認輸了，對方獲勝\n");
+        else if(outcome == GAME_OUTCOME_WIN)printf("對方認輸，你獲勝\n");
+    }
+    else if(strcmp(reason, GAME_ABORT_VIOLATION) == 0){
+        if(outcome == GAME_OUTCOME_WIN)printf("對方違規，你獲勝\n");
+        else if(outcome == GAME_OUTCOME_LOSE)printf("對方判定你違規，你落敗\n");
+    }
+    else if(strcmp(reason, GAME_ABORT_TIMEOUT) == 0){
+        if(outcome == GAME_OUTCOME_LOSE)printf("你逾時，對方獲勝\n");
+        else if(outcome == GAME_OUTCOME_WIN)printf("對方逾時，你獲勝\n");
+    }
+    else if(strcmp(reason, GAME_ABORT_ERROR) == 0 && outcome == GAME_OUTCOME_NONE){
+        printf("遊戲因錯誤中止，不計勝負\n");
+    }else{
+        printf("遊戲中止\n");
+    }
+}
+
+static void finish(enum game_end_cause cause,
+                   enum game_outcome outcome,
+                   const char *reason)
+{
+    if(g.st != ST_PLAYING) return;
+    const struct game_ops *temp_ops = g.ops;
+    g.st = ST_IDLE;
+    if(temp_ops->raw_input){
         core_set_stdin_raw(0);
     }
-
-    struct game_end end_info;
-    memset(&end_info, 0, sizeof(end_info));
-    end_info.cause = cause;
-    end_info.outcome = outcome;
-    end_info.reason = reason;
-
-    if (ops && ops->on_end) {
-        ops->on_end(&end_info);
-    }
-    g_in_end_callback = 0;
+    if(cause == GAME_END_LOCAL_ABORT || cause == GAME_END_PEER_ABORT){
+        print_abort_result(reason, outcome);
+        fflush(stdout);
+    } 
+    struct game_end end;
+    end.cause = cause;
+    end.outcome = outcome;
+    end.reason = reason;
+    temp_ops->on_end(&end);
 }
+
+void game_end(void)
+{
+    finish(GAME_END_NORMAL, GAME_OUTCOME_NONE, NULL);
+}
+
+void game_abort(const char *reason)
+{
+    enum game_outcome outcome = GAME_OUTCOME_NONE;
+    if(g.st != ST_PLAYING) return;
+    if(strcmp(reason, GAME_ABORT_RESIGN) == 0){
+        outcome = GAME_OUTCOME_LOSE;
+    }else if(strcmp(reason, GAME_ABORT_VIOLATION) == 0){
+        outcome = GAME_OUTCOME_WIN;
+    }else{
+        outcome = GAME_OUTCOME_NONE;
+        reason = GAME_ABORT_ERROR;
+    }
+    if(peer_send("%s %u %s", MSG_GAME_ABORT, g.game_id, reason) == -1){
+        printf("傳送失敗\n");
+        fflush(stdout);
+    }
+    finish(GAME_END_LOCAL_ABORT, outcome, reason);
+}
+
+void game_timeout(int loser_is_host)
+{
+    enum game_outcome outcome;
+    if(g.st != ST_PLAYING) return;
+    const char *loser = loser_is_host ? GAME_ROLE_HOST : GAME_ROLE_GUEST;
+    if(loser_is_host == g.is_host){
+        outcome = GAME_OUTCOME_LOSE;
+    }else{
+        outcome = GAME_OUTCOME_WIN;
+    }
+    if(peer_send("%s %u timeout %s", MSG_GAME_ABORT, g.game_id, loser) == -1){
+        printf("傳送失敗\n");
+        fflush(stdout);
+    }
+    finish(GAME_END_LOCAL_ABORT, outcome, GAME_ABORT_TIMEOUT);
+}
+
+static void on_abort(const char *line, int64_t now_ms)
+{
+    (void)now_ms;
+    char reason[16];
+    char role[16] = "";
+    uint32_t id;
+    int n = sscanf(line, "%*s %u %15s %15s", &id, reason, role);
+    if(n < 2) return;
+    if(g.st != ST_PLAYING || g.game_id != id) return;
+
+    enum game_outcome outcome = GAME_OUTCOME_NONE;
+    const char *final_reason = GAME_ABORT_ERROR;
+
+    if(strcmp(reason, GAME_ABORT_RESIGN) == 0){
+        outcome = GAME_OUTCOME_WIN;
+        final_reason = GAME_ABORT_RESIGN;
+    }else if(strcmp(reason, GAME_ABORT_VIOLATION) == 0){
+        outcome = GAME_OUTCOME_LOSE;
+        final_reason = GAME_ABORT_VIOLATION;
+    }else if(strcmp(reason, GAME_ABORT_TIMEOUT) == 0){
+        const char *me = g.is_host ? GAME_ROLE_HOST : GAME_ROLE_GUEST;
+        const char *other = g.is_host ? GAME_ROLE_GUEST : GAME_ROLE_HOST;
+        if(n >= 3 && strcmp(role, me) == 0){
+            outcome = GAME_OUTCOME_LOSE;
+            final_reason = GAME_ABORT_TIMEOUT;
+        }else if(n >= 3 && strcmp(role, other) == 0){
+            outcome = GAME_OUTCOME_WIN;
+            final_reason = GAME_ABORT_TIMEOUT;
+        }
+    }
+    finish(GAME_END_PEER_ABORT, outcome, final_reason);
+}
+
+/* ---- 第 3 節：給 conv ---- */
 
 void game_session_start(int is_host)
 {
-    if (g_state == GSTATE_PLAYING && g_active_ops && g_active_ops->raw_input) {
-        core_set_stdin_raw(0);
-    }
-    g_state = GSTATE_IDLE;
-    g_is_host = (is_host != 0) ? 1 : 0;
-    g_next_seq = 0;
-    g_in_end_callback = 0;
-    clear_invite_state();
-}
-
-static int is_game_cmd_line(const char *line, char *out_type, size_t cap)
-{
-    if (strcmp(line, "/rps") == 0) {
-        snprintf(out_type, cap, "%s", GAME_TYPE_RPS);
-        return 1;
-    }
-    if (strcmp(line, "/c4") == 0) {
-        snprintf(out_type, cap, "%s", GAME_TYPE_C4);
-        return 1;
-    }
-    if (strcmp(line, "/tug") == 0) {
-        snprintf(out_type, cap, "%s", GAME_TYPE_TUG);
-        return 1;
-    }
-    return 0;
+    memset(&g, 0, sizeof g);
+    g.is_host = is_host;
 }
 
 int game_on_stdin(const char *line, int64_t now_ms)
 {
-    if (!line || g_in_end_callback) {
-        return 0;
-    }
+    switch(g.st){
+        case ST_IDLE:{
+            const char *type;
+            type = cmd_to_type(line);
+            if(type == NULL) return 0;
+            const struct game_ops *ops;
+            ops = find_ops(type);
+            if(ops == NULL){
+                printf("尚未提供這個遊戲\n");
+                fflush(stdout);
+                return 1;
+            }
+            uint32_t id = new_game_id();
+            if(peer_send("%s %u %s", MSG_GAME_INVITE, id, type) == -1){
+                printf("傳送失敗\n");
+                fflush(stdout);
+                return 1;
+            }
+            g.st = ST_INVITING;
+            g.game_id = id;
+            g.ops = ops;
+            g.i_invited = 1;
+            g.deadline_ms = now_ms + GAME_INVITE_TIMEOUT_MS;
+            return 1;
+        }
+        case ST_INVITING:{
+            const char *type;
+            type = cmd_to_type(line);
+            if(type != NULL){
+                printf("已送出邀請，等待對方回覆\n");
+                fflush(stdout);
+                return 1;
+            }else{
+                return 0;
+            }
 
-    char gtype[16];
-    int is_cmd = is_game_cmd_line(line, gtype, sizeof(gtype));
-
-    if (g_state == GSTATE_IDLE) {
-        if (!is_cmd) {
+        }
+        case ST_INVITED:{
+            if(strcmp(line, "/y") == 0){
+                if(peer_send("%s %u", MSG_GAME_ACCEPT, g.game_id) == -1){
+                    printf("傳送失敗\n");
+                    fflush(stdout);
+                    return 1;
+                }
+                enter_playing(now_ms);
+                return 1;
+            }else if(strcmp(line, "/n") == 0){
+                if(peer_send("%s %u", MSG_GAME_REJECT, g.game_id) == -1){
+                    printf("傳送失敗\n");
+                    fflush(stdout);
+                    return 1;
+                }
+                g.st = ST_IDLE;
+                return 1;
+            }else{
+                return 0;
+            }
+        }
+        case ST_PLAYING:{
+            if(strcmp(line, "/resign") == 0){
+                game_abort(GAME_ABORT_RESIGN);
+                return 1;
+            }
+            if(strcmp(line, "/skip") == 0 || strcmp(line, "/quit") == 0){
+                return 0;
+            }
+            g.ops->on_stdin(line, now_ms);
+            return 1;
+        }
+        default:
             return 0;
-        }
-        const struct game_ops *ops = find_ops(gtype);
-        if (!ops) {
-            printf("[Game] 目前尚未支援 %s\n", gtype);
-            fflush(stdout);
-            return 1;
-        }
-        uint32_t gid = alloc_game_id();
-        if (peer_send("%s %u %s", MSG_GAME_INVITE, gid, gtype) < 0) {
-            return 1;
-        }
-        g_game_id = gid;
-        g_i_invited = 1;
-        g_active_ops = ops;
-        g_invite_deadline_ms = now_ms + GAME_INVITE_TIMEOUT_MS;
-        g_state = GSTATE_INVITING;
-        printf("[Game] 已送出 %s 邀請，等待對方回覆...\n", gtype);
-        fflush(stdout);
-        return 1;
     }
-
-    if (g_state == GSTATE_INVITING) {
-        if (is_cmd) {
-            printf("[Game] 已經送出邀請，請等待對方回覆\n");
-            fflush(stdout);
-            return 1;
-        }
-        return 0;
-    }
-
-    if (g_state == GSTATE_INVITED) {
-        if (strcmp(line, "/y") == 0) {
-            const struct game_ops *ops = g_active_ops;
-            uint32_t gid = g_game_id;
-            int invited_flag = g_i_invited;
-            if (!ops) {
-                peer_send("%s %u", MSG_GAME_REJECT, gid);
-                clear_invite_state();
-                g_state = GSTATE_IDLE;
-                return 1;
-            }
-            if (peer_send("%s %u", MSG_GAME_ACCEPT, gid) < 0) {
-                clear_invite_state();
-                g_state = GSTATE_IDLE;
-                return 1;
-            }
-            g_invite_deadline_ms = 0;
-            g_state = GSTATE_PLAYING;
-            if (ops->raw_input) {
-                core_set_stdin_raw(1);
-            }
-            struct game_start start_info;
-            start_info.game_id = gid;
-            start_info.is_host = g_is_host;
-            start_info.i_invited = invited_flag;
-            start_info.now_ms = now_ms;
-            if (ops->on_start) {
-                ops->on_start(&start_info);
-            }
-            return 1;
-        }
-        if (strcmp(line, "/n") == 0) {
-            peer_send("%s %u", MSG_GAME_REJECT, g_game_id);
-            clear_invite_state();
-            g_state = GSTATE_IDLE;
-            printf("[Game] 已拒絕遊戲邀請\n");
-            fflush(stdout);
-            return 1;
-        }
-        return 0;
-    }
-
-    /* GSTATE_PLAYING */
-    if (g_active_ops && g_active_ops->raw_input) {
-        if (g_active_ops->on_stdin) {
-            g_active_ops->on_stdin(line, now_ms);
-        }
-        return 1;
-    }
-
-    if (strcmp(line, "/resign") == 0) {
-        game_abort(GAME_ABORT_RESIGN);
-        return 1;
-    }
-    if (strcmp(line, "/skip") == 0 || strcmp(line, "/quit") == 0) {
-        return 0;
-    }
-    if (g_active_ops && g_active_ops->on_stdin) {
-        g_active_ops->on_stdin(line, now_ms);
-    }
-    return 1;
-}
-
-static int msg_belongs_to_game_system(const char *cmd)
-{
-    if (strncmp(cmd, "GAME_", 5) == 0 ||
-        strncmp(cmd, "RPS_", 4) == 0 ||
-        strncmp(cmd, "C4_", 3) == 0 ||
-        strncmp(cmd, "TUG_", 4) == 0) {
-        return 1;
-    }
-    return 0;
-}
-
-static int msg_belongs_to_ops(const struct game_ops *ops, const char *cmd)
-{
-    if (!ops || !ops->type) {
-        return 0;
-    }
-    if (strcmp(ops->type, GAME_TYPE_C4) == 0) {
-        return strncmp(cmd, "C4_", 3) == 0;
-    }
-    if (strcmp(ops->type, GAME_TYPE_RPS) == 0) {
-        return strncmp(cmd, "RPS_", 4) == 0;
-    }
-    if (strcmp(ops->type, GAME_TYPE_TUG) == 0) {
-        return strncmp(cmd, "TUG_", 4) == 0;
-    }
-    return 0;
 }
 
 int game_on_peer_line(const char *line, int64_t now_ms)
 {
-    if (!line || g_in_end_callback) {
-        return 0;
+    if(is_game_msg(line) == 0) return 0;
+    char name[32];
+    sscanf(line, "%31s", name);
+    if(strcmp(name, MSG_GAME_INVITE) == 0){
+        on_invite(line, now_ms);
+    }else if (strcmp(name, MSG_GAME_ACCEPT) == 0){
+        on_accept(line, now_ms);
+    }else if (strcmp(name, MSG_GAME_REJECT) == 0){
+        on_reject(line, now_ms);
+    }else if(strcmp(name, MSG_GAME_ABORT) == 0){
+        on_abort(line, now_ms);
+    }else{
+        on_game_msg(line, now_ms);
     }
-
-    char cmd[32];
-    if (sscanf(line, "%31s", cmd) != 1) {
-        return 0;
-    }
-    if (!msg_belongs_to_game_system(cmd)) {
-        return 0;
-    }
-
-    const char *p = line + strlen(cmd);
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-
-    if (strcmp(cmd, MSG_GAME_INVITE) == 0) {
-        uint32_t gid = 0;
-        char gtype[16];
-        if (sscanf(p, "%u %15s", &gid, gtype) != 2) {
-            return 1;
-        }
-        const struct game_ops *ops = find_ops(gtype);
-        if (g_state == GSTATE_PLAYING || !ops) {
-            peer_send("%s %u", MSG_GAME_REJECT, gid);
-            return 1;
-        }
-        if (g_state == GSTATE_INVITING) {
-            if (g_is_host) {
-                return 1;
-            }
-            clear_invite_state();
-            g_state = GSTATE_IDLE;
-        }
-        if (g_state == GSTATE_IDLE) {
-            g_game_id = gid;
-            g_i_invited = 0;
-            g_active_ops = ops;
-            g_invite_deadline_ms = now_ms + GAME_INVITE_TIMEOUT_MS;
-            g_state = GSTATE_INVITED;
-            printf("[Game] 收到 %s 遊戲邀請（編號 %u），輸入 /y 接受或 /n 拒絕\n", gtype, gid);
-            fflush(stdout);
-        }
-        return 1;
-    }
-
-    if (strcmp(cmd, MSG_GAME_ACCEPT) == 0) {
-        uint32_t gid = 0;
-        if (sscanf(p, "%u", &gid) == 1 &&
-            g_state == GSTATE_INVITING && gid == g_game_id) {
-            const struct game_ops *ops = g_active_ops;
-            int invited_flag = g_i_invited;
-            g_invite_deadline_ms = 0;
-            g_state = GSTATE_PLAYING;
-            if (ops && ops->raw_input) {
-                core_set_stdin_raw(1);
-            }
-            struct game_start start_info;
-            start_info.game_id = gid;
-            start_info.is_host = g_is_host;
-            start_info.i_invited = invited_flag;
-            start_info.now_ms = now_ms;
-            if (ops && ops->on_start) {
-                ops->on_start(&start_info);
-            }
-        }
-        return 1;
-    }
-
-    if (strcmp(cmd, MSG_GAME_REJECT) == 0) {
-        uint32_t gid = 0;
-        if (sscanf(p, "%u", &gid) == 1 &&
-            g_state == GSTATE_INVITING && gid == g_game_id) {
-            clear_invite_state();
-            g_state = GSTATE_IDLE;
-            printf("[Game] 對方拒絕了遊戲邀請\n");
-            fflush(stdout);
-        }
-        return 1;
-    }
-
-    if (strcmp(cmd, MSG_GAME_ABORT) == 0) {
-        uint32_t gid = 0;
-        char reason[32];
-        char role_arg[16];
-        int nfields = sscanf(p, "%u %31s %15s", &gid, reason, role_arg);
-        if (nfields >= 2 && g_state == GSTATE_PLAYING && gid == g_game_id) {
-            enum game_outcome outcome = GAME_OUTCOME_NONE;
-            const char *canon_reason = GAME_ABORT_ERROR;
-
-            if (strcmp(reason, GAME_ABORT_RESIGN) == 0 && nfields == 2) {
-                outcome = GAME_OUTCOME_WIN;
-                canon_reason = GAME_ABORT_RESIGN;
-                printf("[Game] 對方認輸，你獲勝！\n");
-            } else if (strcmp(reason, GAME_ABORT_VIOLATION) == 0 && nfields == 2) {
-                outcome = GAME_OUTCOME_LOSE;
-                canon_reason = GAME_ABORT_VIOLATION;
-                printf("[Game] 遊戲違規中止，你落敗。\n");
-            } else if (strcmp(reason, GAME_ABORT_TIMEOUT) == 0 && nfields == 3) {
-                int loser_is_host = -1;
-                if (strcmp(role_arg, GAME_ROLE_HOST) == 0) {
-                    loser_is_host = 1;
-                } else if (strcmp(role_arg, GAME_ROLE_GUEST) == 0) {
-                    loser_is_host = 0;
-                }
-                if (loser_is_host >= 0) {
-                    int i_am_loser = (loser_is_host == g_is_host) ? 1 : 0;
-                    outcome = i_am_loser ? GAME_OUTCOME_LOSE : GAME_OUTCOME_WIN;
-                    canon_reason = GAME_ABORT_TIMEOUT;
-                    printf("[Game] 遊戲逾時中止，%s。\n", i_am_loser ? "你落敗" : "你獲勝");
-                } else {
-                    printf("[Game] 遊戲因錯誤中止。\n");
-                }
-            } else if (strcmp(reason, GAME_ABORT_ERROR) == 0 && nfields == 2) {
-                outcome = GAME_OUTCOME_NONE;
-                canon_reason = GAME_ABORT_ERROR;
-                printf("[Game] 遊戲因錯誤中止。\n");
-            } else {
-                printf("[Game] 收到格式異常的 GAME_ABORT，以錯誤中止。\n");
-            }
-            fflush(stdout);
-            finish_playing(GAME_END_PEER_ABORT, outcome, canon_reason);
-        }
-        return 1;
-    }
-
-    if (g_state == GSTATE_PLAYING && g_active_ops && msg_belongs_to_ops(g_active_ops, cmd)) {
-        uint32_t gid = 0;
-        const char *after_gid = p;
-        if (sscanf(p, "%u", &gid) == 1 && gid == g_game_id) {
-            while (*after_gid && *after_gid != ' ' && *after_gid != '\t') {
-                after_gid++;
-            }
-            while (*after_gid == ' ' || *after_gid == '\t') {
-                after_gid++;
-            }
-            if (g_active_ops->on_peer) {
-                g_active_ops->on_peer(cmd, after_gid, now_ms);
-            }
-        }
-    }
-
     return 1;
 }
 
 void game_on_peer_gone(void)
 {
-    if (g_state == GSTATE_IDLE) {
-        return;
-    }
-    if (g_state == GSTATE_PLAYING) {
-        finish_playing(GAME_END_PEER_GONE, GAME_OUTCOME_NONE, NULL);
-        return;
-    }
-    clear_invite_state();
-    g_state = GSTATE_IDLE;
+    if (g.st == ST_INVITING || g.st == ST_INVITED) g.st = ST_IDLE;
+    else if(g.st == ST_PLAYING)finish(GAME_END_PEER_GONE, GAME_OUTCOME_NONE, NULL);
 }
 
 void game_on_local_exit(void)
 {
-    if (g_state == GSTATE_IDLE) {
-        return;
-    }
-    if (g_state == GSTATE_PLAYING) {
-        finish_playing(GAME_END_SHUTDOWN, GAME_OUTCOME_NONE, NULL);
-        return;
-    }
-    clear_invite_state();
-    g_state = GSTATE_IDLE;
+    if (g.st == ST_INVITING || g.st == ST_INVITED) g.st = ST_IDLE;
+    else if(g.st == ST_PLAYING)finish(GAME_END_SHUTDOWN, GAME_OUTCOME_NONE, NULL);
 }
 
 void game_on_tick(int64_t now_ms)
 {
-    if (g_in_end_callback) {
-        return;
-    }
-    if ((g_state == GSTATE_INVITING || g_state == GSTATE_INVITED) &&
-        g_invite_deadline_ms > 0 && now_ms >= g_invite_deadline_ms) {
-        if (g_state == GSTATE_INVITED) {
-            peer_send("%s %u", MSG_GAME_REJECT, g_game_id);
-        }
-        clear_invite_state();
-        g_state = GSTATE_IDLE;
-        return;
-    }
-    if (g_state == GSTATE_PLAYING && g_active_ops && g_active_ops->on_tick) {
-        g_active_ops->on_tick(now_ms);
+    if (g.st == ST_INVITING && (now_ms >= g.deadline_ms)){
+        g.st = ST_IDLE;
+    }else if(g.st == ST_INVITED && (now_ms >= g.deadline_ms)){
+        peer_send("%s %u", MSG_GAME_REJECT, g.game_id);
+        g.st = ST_IDLE;
+    }else if(g.st == ST_PLAYING){
+        g.ops->on_tick(now_ms);
     }
 }
 
 int game_next_timeout_ms(int64_t now_ms)
 {
-    int best = -1;
-    if ((g_state == GSTATE_INVITING || g_state == GSTATE_INVITED) &&
-        g_invite_deadline_ms > 0) {
-        int64_t diff = g_invite_deadline_ms - now_ms;
-        best = (diff <= 0) ? 0 : (int)diff;
+    if (g.st == ST_IDLE) return -1;
+    if (g.st == ST_PLAYING){
+        return g.ops->next_timeout_ms(now_ms);
     }
-    if (g_state == GSTATE_PLAYING && g_active_ops && g_active_ops->next_timeout_ms) {
-        int g_to = g_active_ops->next_timeout_ms(now_ms);
-        if (g_to >= 0 && (best < 0 || g_to < best)) {
-            best = g_to;
-        }
-    }
-    return best;
+    int64_t rest_time = g.deadline_ms - now_ms;
+    if(rest_time < 0 ) rest_time = 0;
+    return (int)rest_time;
 }
 
 int game_active(void)
 {
-    return (g_state == GSTATE_PLAYING) ? 1 : 0;
-}
-
-void game_end(void)
-{
-    if (g_state != GSTATE_PLAYING) {
-        return;
-    }
-    finish_playing(GAME_END_NORMAL, GAME_OUTCOME_NONE, NULL);
-}
-
-void game_abort(const char *reason)
-{
-    if (g_state != GSTATE_PLAYING) {
-        return;
-    }
-    uint32_t gid = g_game_id;
-    const char *r = reason ? reason : GAME_ABORT_ERROR;
-    enum game_outcome outcome = GAME_OUTCOME_NONE;
-
-    if (strcmp(r, GAME_ABORT_RESIGN) == 0) {
-        outcome = GAME_OUTCOME_LOSE;
-        printf("[Game] 你已認輸。\n");
-    } else if (strcmp(r, GAME_ABORT_VIOLATION) == 0) {
-        outcome = GAME_OUTCOME_WIN;
-        printf("[Game] 偵測到違規，你獲勝！\n");
-    } else if (strcmp(r, GAME_ABORT_ERROR) == 0) {
-        outcome = GAME_OUTCOME_NONE;
-        printf("[Game] 遊戲因錯誤中止。\n");
-    } else {
-        r = GAME_ABORT_ERROR;
-        outcome = GAME_OUTCOME_NONE;
-        printf("[Game] 遊戲因錯誤中止。\n");
-    }
-    fflush(stdout);
-
-    peer_send("%s %u %s", MSG_GAME_ABORT, gid, r);
-    finish_playing(GAME_END_LOCAL_ABORT, outcome, r);
-}
-
-void game_timeout(int loser_is_host)
-{
-    if (g_state != GSTATE_PLAYING) {
-        return;
-    }
-    uint32_t gid = g_game_id;
-    const char *loser_role = loser_is_host ? GAME_ROLE_HOST : GAME_ROLE_GUEST;
-    int i_am_loser = ((loser_is_host ? 1 : 0) == g_is_host) ? 1 : 0;
-    enum game_outcome outcome = i_am_loser ? GAME_OUTCOME_LOSE : GAME_OUTCOME_WIN;
-
-    printf("[Game] 遊戲逾時中止，%s。\n", i_am_loser ? "你落敗" : "你獲勝");
-    fflush(stdout);
-
-    peer_send("%s %u %s %s", MSG_GAME_ABORT, gid, GAME_ABORT_TIMEOUT, loser_role);
-    finish_playing(GAME_END_LOCAL_ABORT, outcome, GAME_ABORT_TIMEOUT);
+    return g.st == ST_PLAYING;
 }

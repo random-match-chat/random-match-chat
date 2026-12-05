@@ -77,6 +77,21 @@ _Static_assert(CONNECT_TIMEOUT_S < WAIT_INBOUND_TIMEOUT_S
 _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
                "timeouts must satisfy connect + hello_ack < round_deadline");
 
+/* ===== client 與 server 之間的 heartbeat ===== */
+#define HB_INTERVAL_S        2   /* client 每隔幾秒送一次 PING */
+#define HB_TIMEOUT_S         6   /* 超過幾秒沒收到對方任何資料就判定斷線（server、client 共用） */
+
+/* ===== P2P 連線的 TCP keepalive ===== */
+#define P2P_KEEPIDLE_S       5   /* 閒置幾秒後開始送 probe */
+#define P2P_KEEPINTVL_S      2   /* probe 之間隔幾秒 */
+#define P2P_KEEPCNT          3   /* 連續幾個 probe 沒回應就斷線 */
+#define P2P_USER_TIMEOUT_MS  11000  /* 送出的資料超過幾 ms 沒被 ACK 就斷線（TCP_USER_TIMEOUT） */
+
+_Static_assert(HB_INTERVAL_S * 3 <= HB_TIMEOUT_S,
+               "heartbeat timeout must be at least 3 ping intervals");
+_Static_assert(HB_TIMEOUT_S * 1000 < P2P_KEEPINTVL_S * P2P_KEEPCNT * 1000 + CONFIRM_WAIT_MS,
+               "heartbeat timeout must be shorter than p2p keepalive detection plus confirm wait");
+
 /* 連線階段輪次：MATCH 隱含第 1 輪，SWAP 之後是第 2 輪 */
 #define CONN_ROUND_1  1
 #define CONN_ROUND_2  2
@@ -146,7 +161,10 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
  *  GAME_ACCEPT <game_id> / GAME_REJECT <game_id>
  *  GAME_ABORT <game_id> resign|violation|error
  *  GAME_ABORT <game_id> timeout host|guest   最後一個欄位是輸家的角色（絕對角色，不是「我」）
- *  RPS_COMMIT / RPS_REVEAL / C4_MOVE / C4_END / TUG_START / TUG_PULL / TUG_STATE / TUG_END
+ *
+ *  RPS_COMMIT <game_id> <round> <hash>
+ *  RPS_REVEAL <game_id> <round> <move> <nonce>
+ *  C4_MOVE / C4_END / TUG_START / TUG_PULL / TUG_STATE / TUG_END
  */
 #define MSG_HELLO          "HELLO"
 #define MSG_HELLO_ACK      "HELLO_ACK"
@@ -186,6 +204,15 @@ _Static_assert(CONNECT_TIMEOUT_S + HELLO_ACK_TIMEOUT_S < ROUND_DEADLINE_S,
 /* GAME_ABORT timeout 的輸家欄位：host 為主動 connect 的一方 */
 #define GAME_ROLE_HOST   "host"
 #define GAME_ROLE_GUEST  "guest"
+
+/* 猜拳的欄位：
+ *   round   回合數，從 1 開始；平手時同一場遊戲 round + 1 重來
+ *   move    r（石頭）、p（布）、s（剪刀）
+ *   nonce   16 個隨機 byte 轉成 32 個小寫十六進位字元
+ *   hash    SHA-256 轉成 64 個小寫十六進位字元，輸入字串為 "<role>:<move>:<nonce>"，
+ *           role 是送出 commit 的一方的角色（GAME_ROLE_HOST 或 GAME_ROLE_GUEST）
+ * 收到 RPS_REVEAL 後，用對方的角色、收到的 move 與 nonce 重算 hash，與先前收到的 commit
+ * 比對；欄位格式不符或比對不符，視為違規。 */
 
 /* ===== 6. 標籤 =====
  * 線上傳名稱（TAGS music,game）；server 轉成 uint32_t bitmask。

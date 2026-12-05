@@ -41,6 +41,18 @@ def rst_close(sock):
 
 
 def recv_line(sock, timeout=3.0):
+    """讀一行；client 送來的 PING 當成 heartbeat，回 PONG 後繼續讀（P2P 連線不會有 PING）。"""
+    while True:
+        line = recv_raw_line(sock, timeout)
+        if line != "PING":
+            return line
+        try:
+            sock.sendall(b"PONG\n")
+        except OSError:
+            pass
+
+
+def recv_raw_line(sock, timeout=3.0):
     sock.settimeout(timeout)
     buf = b""
     try:
@@ -57,13 +69,28 @@ def recv_line(sock, timeout=3.0):
 
 
 def expect_no_line(sock, wait_sec=1.0):
-    sock.settimeout(wait_sec)
-    try:
-        data = sock.recv(1024)
-        if data:
-            raise AssertionError(f"預期無訊息，卻收到: {data!r}")
-    except socket.timeout:
-        return
+    """wait_sec 秒內不能收到任何訊息；PING 不算，會回 PONG。"""
+    end = time.time() + wait_sec
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return
+        sock.settimeout(left)
+        try:
+            data = sock.recv(1024)
+        except socket.timeout:
+            return
+        if not data:
+            return
+        pings = data.count(b"PING\n")
+        for _ in range(pings):
+            try:
+                sock.sendall(b"PONG\n")
+            except OSError:
+                pass
+        rest = data.replace(b"PING\n", b"")
+        if rest:
+            raise AssertionError(f"預期無訊息，卻收到: {rest!r}")
 
 
 def send_stdin(proc, text):
