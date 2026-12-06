@@ -2,17 +2,30 @@
 #include "games/game.h"
 #include "client/core.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define C4_MOVE_TIMEOUT_MS  30000   /* 每步落子時限（30 秒） */
+#define C4_PEER_GRACE_MS     5000   /* 輪到對方時額外等待的寬限時間（5 秒） */
+
 static struct {
     int active;
     uint32_t game_id;
+    int is_host;
     int self_piece;
     int peer_piece;
+    int64_t turn_deadline_ms;
     struct c4_board board;
 } g_c4;
+
+static int64_t c4_expire_ms(void) {
+    if (g_c4.board.current_player == g_c4.self_piece) {
+        return g_c4.turn_deadline_ms;
+    }
+    return g_c4.turn_deadline_ms + C4_PEER_GRACE_MS;
+}
 
 static void print_board(const struct c4_board *b) {
     printf("\n");
@@ -74,6 +87,7 @@ static void c4_op_on_start(const struct game_start *s) {
 
     g_c4.active = 1;
     g_c4.game_id = s->game_id;
+    g_c4.is_host = s->is_host;
     if (!s->i_invited) {
         g_c4.self_piece = C4_P1;
         g_c4.peer_piece = C4_P2;
@@ -83,15 +97,16 @@ static void c4_op_on_start(const struct game_start *s) {
     }
 
     c4_init(&g_c4.board, C4_P1);
-    printf("四子棋開始！你是 %s（%c），輸入 0-%d 落子，輸入 /resign 認輸\n",
+    g_c4.turn_deadline_ms = s->now_ms + C4_MOVE_TIMEOUT_MS;
+    printf("四子棋開始！你是 %s（%c），每步限時 %d 秒，輸入 0-%d 落子，輸入 /resign 認輸\n",
            (g_c4.self_piece == C4_P1) ? "先手" : "後手",
            (g_c4.self_piece == C4_P1) ? 'X' : 'O',
+           C4_MOVE_TIMEOUT_MS / 1000,
            C4_COLS - 1);
     print_board(&g_c4.board);
 }
 
 static void c4_op_on_stdin(const char *input, int64_t now_ms) {
-    (void)now_ms;
     if (!g_c4.active || !input) return;
 
     const char *p_in = input;
@@ -129,6 +144,7 @@ static void c4_op_on_stdin(const char *input, int64_t now_ms) {
         return;
     }
 
+    g_c4.turn_deadline_ms = now_ms + C4_MOVE_TIMEOUT_MS;
     print_board(&g_c4.board);
     if (check_and_finish_if_over()) {
         return;
@@ -136,7 +152,6 @@ static void c4_op_on_stdin(const char *input, int64_t now_ms) {
 }
 
 static void c4_op_on_peer(const char *name, const char *args, int64_t now_ms) {
-    (void)now_ms;
     if (!g_c4.active || !name) return;
 
     if (strcmp(name, MSG_C4_MOVE) != 0) {
@@ -160,6 +175,7 @@ static void c4_op_on_peer(const char *name, const char *args, int64_t now_ms) {
         return;
     }
 
+    g_c4.turn_deadline_ms = now_ms + C4_MOVE_TIMEOUT_MS;
     printf("對方在第 %d 欄落子\n", col);
     print_board(&g_c4.board);
     if (check_and_finish_if_over()) {
@@ -168,12 +184,21 @@ static void c4_op_on_peer(const char *name, const char *args, int64_t now_ms) {
 }
 
 static void c4_op_on_tick(int64_t now_ms) {
-    (void)now_ms;
+    if (!g_c4.active) return;
+    if (now_ms < c4_expire_ms()) return;
+
+    int loser_is_host = (g_c4.board.current_player == g_c4.self_piece)
+                        ? g_c4.is_host
+                        : !g_c4.is_host;
+    game_timeout(loser_is_host);
 }
 
 static int c4_op_next_timeout_ms(int64_t now_ms) {
-    (void)now_ms;
-    return -1;
+    if (!g_c4.active) return -1;
+    int64_t rem = c4_expire_ms() - now_ms;
+    if (rem <= 0) return 0;
+    if (rem > INT_MAX) return INT_MAX;
+    return (int)rem;
 }
 
 static void c4_op_on_end(const struct game_end *e) {
