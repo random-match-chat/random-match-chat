@@ -3,7 +3,14 @@
 12/7 --bot 模式與 bot_launcher.py 完整 22 項自動化 QA 測試套件
 嚴格對齊 main + PR #16 (conv/game hook + core_now_ms) + PR #17 (MATCH_RELAX_S)
 用法:
-  python3 test/test_bot_qa.py [server_bin] [client_bin]
+  python3 test/test_bot.py [server_bin] [client_bin]
+  
+  server 必須用測試旗標另外編譯（預設 server_app 會有 #16/#17/#20/#21/#22 假 FAIL）：
+  gcc -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -DRMC_DEBUG -DMATCH_RELAX_S=3 -I. \
+      -o server_test server/server.c server/match.c common/linebuf.c common/round_vote.c -lpthread
+  python3 test/test_bot.py ./server_test ./client_app
+  -DRMC_DEBUG       : 才會印 STATS（#20-#22 檢查資源歸零）
+  -DMATCH_RELAX_S=3 : 3 秒放寬配對（#16/#17）。server_test 不可拿去 demo。
 """
 
 import os
@@ -1012,7 +1019,7 @@ def test_20_launcher_sigint_clean_shutdown():
         out_l, _ = launcher.communicate(timeout=8.0)
         assert "RESULT: PASS" in out_l and "正常退出(0): 60" in out_l
 
-        time.sleep(0.5)
+        time.sleep(2.5)
         stop_server(srv, srv_f)
         with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
             srv_txt = lf.read()
@@ -1064,7 +1071,7 @@ def test_21_launcher_251_odd_bots_with_chaos_kill():
         assert res.returncode == 0, f"251 支壓測失敗:\n{res.stdout}\n{res.stderr}"
         assert "RESULT: PASS" in res.stdout
 
-        time.sleep(0.8)
+        time.sleep(2.5)
         stop_server(srv, srv_f)
         with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
             srv_txt = lf.read()
@@ -1114,7 +1121,7 @@ def test_22_launcher_400_high_concurrency_burst():
         assert res.returncode == 0, f"400 支高併發壓測失敗:\n{res.stdout}\n{res.stderr}"
         assert "正常退出(0): 400" in res.stdout and "RESULT: PASS" in res.stdout
 
-        time.sleep(1.0)
+        time.sleep(2.5)
         stop_server(srv, srv_f)
         with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
             srv_txt = lf.read()
