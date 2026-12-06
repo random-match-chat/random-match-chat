@@ -8,6 +8,7 @@
 #include "common/protocol.h"
 #include "games/game.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef enum {
@@ -24,8 +25,20 @@ static int64_t confirm_expiry_ms = 0;
 static struct rv_p2p_state rv_state;
 
 #ifndef DEFAULT_ROUND_MS
-#define DEFAULT_ROUND_MS 60000
+#define DEFAULT_ROUND_MS 180000
 #endif
+
+static int64_t resolve_round_ms(void) {
+    const char *val = getenv("ROUND_DURATION_S");
+    if (val && val[0] != '\0') {
+        char *end = NULL;
+        long sec = strtol(val, &end, 10);
+        if (end != val && *end == '\0' && sec > 0 && sec <= 86400) {
+            return (int64_t)sec * 1000;
+        }
+    }
+    return DEFAULT_ROUND_MS;
+}
 
 #ifndef DEFAULT_VOTE_MS
 #define DEFAULT_VOTE_MS 15000
@@ -57,7 +70,7 @@ void conv_start(int is_host, const char *peer_nick) {
     game_session_start(stored_is_host);
 
     int64_t now_ms = core_now_ms();
-    rv_p2p_init(&rv_state, stored_is_host, DEFAULT_ROUND_MS, DEFAULT_VOTE_MS);
+    rv_p2p_init(&rv_state, stored_is_host, resolve_round_ms(), DEFAULT_VOTE_MS);
     if (stored_is_host) {
         rv_p2p_start_round(&rv_state, 1, rv_state.default_round_ms, now_ms);
     }

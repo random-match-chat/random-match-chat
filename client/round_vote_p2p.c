@@ -51,7 +51,7 @@ void rv_p2p_init(struct rv_p2p_state *st, int is_host, int64_t default_round_ms,
     memset(st, 0, sizeof(*st));
     rv_init(&st->ctx);
     st->is_host = is_host ? 1 : 0;
-    st->default_round_ms = (default_round_ms > 0) ? default_round_ms : 60000;
+    st->default_round_ms = (default_round_ms > 0) ? default_round_ms : 180000;
     st->default_vote_ms  = (default_vote_ms > 0)  ? default_vote_ms  : 15000;
     st->last_action = CONTINUE_ACTION_NONE;
 }
