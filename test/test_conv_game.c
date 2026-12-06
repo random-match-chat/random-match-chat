@@ -224,7 +224,7 @@ static void t_tick_and_timeout(void)
     game_timeout_ret = 0;
     CHECK(conv_next_timeout_ms(1000) == 0);
     game_timeout_ret = -1;
-    CHECK(conv_next_timeout_ms(1000) == -1);
+    CHECK(conv_next_timeout_ms(1000) == 179000);
 }
 
 static void t_idle(void)

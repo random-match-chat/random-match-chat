@@ -413,12 +413,21 @@ def test_09_protocol_wire_format_audit():
 
         # 驗證 Bot 發送聊天訊息並最終觸發 /skip -> BYE + DONE 77 skip
         chats = []
+        round_started = False
         while True:
             pline = sock_readline(p_conn, p_buf, timeout=4.0, auto_pong=False)
             if pline == "BYE":
                 break
+            if pline.startswith("ROUND_START "):
+                parts = pline.split()
+                assert len(parts) == 3 and parts[1] == "1" and parts[2].isdigit() and int(parts[2]) > 0, (
+                    f"ROUND_START 格式異常: {pline}"
+                )
+                round_started = True
+                continue
             assert pline.startswith("CHAT ping_from_bot_wire_"), f"非預期 P2P 訊息: {pline}"
             chats.append(pline)
+        assert round_started, "Host Bot 未發送 ROUND_START"
         assert 2 <= len(chats) <= 4, f"Bot 發話句數超出 [2, 4] 範圍: {len(chats)}"
 
         done_line = sock_readline(s_conn, s_buf, timeout=3.0)

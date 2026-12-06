@@ -204,6 +204,7 @@ def case_01_connect_ok(h):
         pconn.sendall(b"HELLO_ACK 101 1\n")
         assert recv_line(conn, 3.0) == "CONN_RESULT 101 1 ok"
         conn.sendall(b"CONNECTED 101\n")
+        assert recv_line(pconn, 2.0).startswith("ROUND_START 1 ")
         time.sleep(0.05)
         send_stdin(proc, "/quit\n")
         assert recv_line(pconn, 2.0) == "BYE"
@@ -431,6 +432,7 @@ def case_13_tcp_fragment_and_coalesce(h):
         pconn.sendall(b"HELLO_ACK 113 1\nCHAT early_hello\n")
         assert recv_line(conn, 3.0) == "CONN_RESULT 113 1 ok"
         conn.sendall(b"CONNECTED 113\n")
+        assert recv_line(pconn, 2.0).startswith("ROUND_START 1 ")
         time.sleep(0.05)
         send_stdin(proc, "/quit\n")
         assert recv_line(pconn, 2.0) == "BYE"
@@ -498,6 +500,7 @@ def case_16_multi_match_lifecycle(h):
         pconn1.sendall(b"HELLO_ACK 1161 1\n")
         assert recv_line(conn, 3.0) == "CONN_RESULT 1161 1 ok"
         conn.sendall(b"CONNECTED 1161\n")
+        assert recv_line(pconn1, 2.0).startswith("ROUND_START 1 ")
         time.sleep(0.05)
         send_stdin(proc, "/skip\n")
         assert recv_line(pconn1, 2.0) == "BYE"
@@ -764,6 +767,7 @@ def case_28_stale_and_out_of_order_state_attacks(h):
         pconn.sendall(b"HELLO_ACK 280 1\n")
         assert recv_line(conn, 3.0) == "CONN_RESULT 280 1 ok"
         conn.sendall(b"CONNECTED 280\n")
+        assert recv_line(pconn, 2.0).startswith("ROUND_START 1 ")
         time.sleep(0.05)
 
         # 進入 CHAT 後收到過期 ABORT 280 或 SWAP 280 2 listen 必須被忽略，不可拆散對話
