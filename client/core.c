@@ -312,6 +312,8 @@ void core_end_session(const char *reason)
     g_match_id = 0;
     g_conn_deadline_ms = 0;
     g_state = STATE_WAIT_MATCH;
+    printf("[Core] 回到等待配對...\n");
+    fflush(stdout);
 }
 
 void core_quit(void)
@@ -601,6 +603,9 @@ int main(int argc, char *argv[])
 {
     if (argc < 5) {
         fprintf(stderr, "用法: %s <server_ip> <server_port> <nick> <tags> [--bot [max_sec]]\n", argv[0]);
+        fprintf(stderr, "tags 1-5 個、以逗號分隔，可用:");
+        for (int i = 0; i < NUM_TAGS; i++) fprintf(stderr, " %s", TAG_NAMES[i]);
+        fputc('\n', stderr);
         return 1;
     }
     if (!proto_nick_valid(argv[3])) {
