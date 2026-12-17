@@ -236,9 +236,11 @@ static void tug_on_start(const struct game_start *s)
     g_tug.last_local_pull_ms = s->now_ms - TUG_MIN_PULL_INTERVAL_MS;
     g_tug.start_ms           = s->now_ms;
     g_tug.deadline_ms        = s->now_ms + TUG_DURATION_MS;
+    g_tug.next_ui_ms         = s->now_ms + TUG_RENDER_INTERVAL_MS;
 
     printf("\n=== 拔河開始！連按 [空白鍵] 或 [Enter] 出力，按 [q] 認輸 ===\n");
-    tug_render(s->now_ms);
+    //tug_render(s->now_ms);
+    fflush(stdout);
 
     /* 由 Host 端發送開局同步封包 TUG_START */
     if (g_tug.is_host) {
